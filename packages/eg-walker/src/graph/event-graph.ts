@@ -556,6 +556,12 @@ export class EventGraph {
       this.agents.intern(batch.ids.agents.nameOf(agent)),
     );
     const parentRanks: number[] = [];
+    // Defer frontier mutation until every event is linked. A linear agent run
+    // would otherwise add and immediately delete every intermediate tip
+    // (O(n) Map/Set traffic for an O(1) net frontier change). Concurrent tips
+    // still land in append order so frontier iteration order is unchanged.
+    const coveredInBatch = new Uint8Array(batch.count);
+    const externalParentsToRemove = new Set<number>();
     let explicit = 0;
     for (let offset = 0; offset < batch.count; offset++) {
       const id = batch.idAt(offset)!;
@@ -592,9 +598,21 @@ export class EventGraph {
       const rank = start + offset;
       for (const parent of parentRanks) {
         this.appendTailChildRank(parent, rank);
-        this.deleteFrontierRank(parent);
+        if (parent >= start) {
+          coveredInBatch[parent - start] = 1;
+        } else {
+          externalParentsToRemove.add(parent);
+        }
       }
-      this.addFrontierRank(rank, id);
+    }
+    for (const parent of externalParentsToRemove) {
+      this.deleteFrontierRank(parent);
+    }
+    for (let offset = 0; offset < batch.count; offset++) {
+      if (coveredInBatch[offset] !== 0) {
+        continue;
+      }
+      this.addFrontierRank(start + offset, batch.idAt(offset)!);
     }
     this.forgetAppended();
     this.invalidateDerivedCaches();

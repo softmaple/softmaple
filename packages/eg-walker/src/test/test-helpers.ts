@@ -56,10 +56,12 @@ export const crdtItem = (
 /**
  * Deep-clone a `GraphEvent` so tests that re-deliver events across
  * replicas can't accidentally share mutable substructure (notably the
- * `parentVersion` Set and the `operation` object). The replica's
- * remote-apply path stores events by reference, so a caller that
- * later mutates the `parentVersion` Set on the original event would
- * silently corrupt every replica that accepted it.
+ * `parentVersion` Set and the `operation` object).
+ *
+ * Production ingest copies accepted events into packed graph columns, so
+ * mutating a caller-owned event after a successful apply does not corrupt
+ * stored history. Tests still clone when the same fixture is applied to
+ * several replicas or mutated between deliveries.
  */
 export const cloneEvent = (event: GraphEvent): GraphEvent => ({
   id: event.id,

@@ -134,4 +134,139 @@ describe("EgWalkerReplica.applyRemoteEvents ownership", () => {
       new Set(["shared:0"]),
     );
   });
+
+  it("detaches a warm retained-engine linear chain from caller-owned objects", () => {
+    const replica = new EgWalkerReplica("receiver");
+    const roots = [
+      insertEvent("a:0", [], 0, "a"),
+      insertEvent("b:0", [], 0, "b"),
+    ];
+    // Concurrent roots leave a retained engine so the follow-up chain stays
+    // on tryApplyWarmBatch instead of applyClosedLinearBatch.
+    replica.applyRemoteEvents(roots);
+    const beforeChain = replica.getReplayStats();
+
+    const chain = Array.from({ length: 8 }, (_, index) =>
+      insertEvent(
+        `c:${index}`,
+        [index === 0 ? "a:0" : `c:${index - 1}`],
+        index + 1,
+        "c",
+      ),
+    );
+    replica.applyRemoteEvents(chain);
+    expect(replica.getReplayStats()).toMatchObject({
+      fullReplays: beforeChain.fullReplays,
+      partialReplays: beforeChain.partialReplays,
+      incrementalApplies: beforeChain.incrementalApplies + chain.length,
+    });
+
+    const before = {
+      text: replica.getText(),
+      graph: replica.exportEventGraph(),
+      serialized: replica.serialize(),
+    };
+    for (const event of [...roots, ...chain]) {
+      mutateCallerOwnedEvent(event);
+    }
+
+    expect(replica.getText()).toBe(before.text);
+    expect(replica.exportEventGraph()).toEqual(before.graph);
+    expect(replica.serialize()).toEqual(before.serialized);
+    expect(replica.exportEventGraph().at(-1)).toMatchObject({
+      parentVersion: new Set([`c:${chain.length - 2}`]),
+      operation: { text: "c", index: chain.length },
+    });
+  });
+
+  it("detaches events that share one operation object and parent Set", () => {
+    const firstParents = new Set<string>();
+    const first = {
+      id: "share:0",
+      parentVersion: firstParents,
+      operation: { type: OPERATION_TYPE.INSERT, index: 0, text: "a" },
+      timestamp: 0,
+    } satisfies GraphEvent;
+    // Intentionally alias the same mutable operation across two concurrent
+    // children after the root is installed.
+    const sharedOperation = {
+      type: OPERATION_TYPE.INSERT,
+      index: 1,
+      text: "b",
+    };
+    const leftParents = new Set(["share:0"]);
+    const rightParents = new Set(["share:0"]);
+    const left = {
+      id: "share:1",
+      parentVersion: leftParents,
+      operation: sharedOperation,
+      timestamp: 1,
+    } satisfies GraphEvent;
+    const right = {
+      id: "share:2",
+      parentVersion: rightParents,
+      operation: sharedOperation,
+      timestamp: 2,
+    } satisfies GraphEvent;
+
+    const replica = new EgWalkerReplica("receiver");
+    replica.applyRemoteEvents([first]);
+    replica.applyRemoteEvents([left, right]);
+
+    sharedOperation.text = "MUTATED";
+    sharedOperation.index = 999;
+    leftParents.add("ghost:0");
+    rightParents.add("ghost:1");
+    firstParents.add("ghost:2");
+
+    expect(replica.getText()).toHaveLength(3);
+    expect(replica.exportEventGraph()).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          id: "share:1",
+          parentVersion: new Set(["share:0"]),
+          operation: { type: OPERATION_TYPE.INSERT, index: 1, text: "b" },
+        }),
+        expect.objectContaining({
+          id: "share:2",
+          parentVersion: new Set(["share:0"]),
+          operation: { type: OPERATION_TYPE.INSERT, index: 1, text: "b" },
+        }),
+      ]),
+    );
+  });
+
+  it("does not retain failed topo-ready batch objects across rollback and retry", () => {
+    const root = insertEvent("root:0", [], 0, "r");
+    const valid = insertEvent("alice:0", [root.id], 1, "a");
+    const invalid = insertEvent("alice:1", [valid.id], 99, "!");
+    const replica = new EgWalkerReplica("receiver");
+    replica.applyRemoteEvents([root]);
+    const before = {
+      text: replica.getText(),
+      graph: replica.exportEventGraph(),
+      pending: replica.getPendingRemoteCount(),
+    };
+
+    expect(() => replica.applyRemoteEvents([valid, invalid])).toThrow();
+    expect(replica.getText()).toBe(before.text);
+    expect(replica.exportEventGraph()).toEqual(before.graph);
+    expect(replica.getPendingRemoteCount()).toBe(before.pending);
+
+    mutateCallerOwnedEvent(valid);
+    mutateCallerOwnedEvent(invalid);
+
+    const retry = [
+      insertEvent("alice:0", [root.id], 1, "a"),
+      insertEvent("alice:1", ["alice:0"], 2, "b"),
+    ];
+    replica.applyRemoteEvents(retry);
+    expect(replica.getText()).toBe("rab");
+    mutateCallerOwnedEvent(retry[0]!);
+    mutateCallerOwnedEvent(retry[1]!);
+    expect(replica.getText()).toBe("rab");
+    expect(replica.exportEventGraph().at(-1)).toMatchObject({
+      operation: { text: "b", index: 2 },
+    });
+  });
 });

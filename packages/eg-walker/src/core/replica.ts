@@ -1156,9 +1156,13 @@ export class EgWalkerReplica {
   /**
    * Atomically validate and accept a remote event batch.
    *
-   * Events are detached from caller-owned objects, causally ordered, and then
-   * appended through one transaction. Any integration failure rolls back the
-   * graph, document, pending queues, replay state, checkpoints, and counters.
+   * Accepted events are stored in packed graph columns (and linear-batch
+   * columns on that fast path), so caller-owned event objects, parent sets,
+   * and operation payloads are not retained after a successful apply. Batches
+   * that are not already topologically ready still allocate detached event
+   * copies while preparing; ready batches validate in place and copy fields
+   * into storage on append. Any integration failure rolls back the graph,
+   * document, pending queues, replay state, checkpoints, and counters.
    */
   applyRemoteEvents(
     events: ReadonlyArray<GraphEvent>,

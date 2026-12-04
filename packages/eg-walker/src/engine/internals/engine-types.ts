@@ -101,6 +101,12 @@ export interface ExternalItemIds {
 export interface EngineStats {
   readonly retreatCount: number;
   readonly advanceCount: number;
+  /**
+   * Number of prepare-view transitions (retreat/advance passes), not the
+   * number of events toggled inside those passes. {@link retreatCount} and
+   * {@link advanceCount} count toggled events.
+   */
+  readonly prepareTransitionCount: number;
   readonly eventsProcessed: number;
   /**
    * Section 3.4 internal-document fast path: number of events whose

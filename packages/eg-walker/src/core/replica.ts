@@ -1618,6 +1618,23 @@ export class EgWalkerReplica {
     readonly lifetimeRecordSplitCount: number;
     readonly lifetimePrepareToggleCount: number;
     readonly lifetimePlaceholderStructuralOperations: number;
+    /**
+     * Engine events that skipped retreat/advance because their parents already
+     * matched the prepare view (Section 3.4 internal-document fast path),
+     * including events absorbed into typed-run extensions.
+     */
+    readonly lifetimeNonConflictingApplies: number;
+    /**
+     * Engine events that paid a prepare-view transition before applying.
+     * Distinct from {@link fullReplays}, which counts whole-graph cold
+     * replays at the replica layer.
+     */
+    readonly lifetimeTransitionApplies: number;
+    /**
+     * Prepare-view transitions (calls to retreat/advance), not the number of
+     * events toggled inside those transitions.
+     */
+    readonly lifetimePrepareTransitions: number;
     readonly fullReplays: number;
     readonly partialReplays: number;
     readonly incrementalApplies: number;
@@ -1682,6 +1699,9 @@ export class EgWalkerReplica {
       lifetimePrepareToggleCount: lifetimeStats?.prepareToggleCount ?? 0,
       lifetimePlaceholderStructuralOperations:
         lifetimeStats?.placeholderStructuralOperations ?? 0,
+      lifetimeNonConflictingApplies: lifetimeStats?.nonConflictingRunCount ?? 0,
+      lifetimeTransitionApplies: lifetimeStats?.fullReplayCount ?? 0,
+      lifetimePrepareTransitions: lifetimeStats?.prepareTransitionCount ?? 0,
       fullReplays: this.fullReplayCount,
       partialReplays: this.partialReplayCount,
       incrementalApplies: this.incrementalApplyCount,
@@ -4070,6 +4090,8 @@ const mergeEngineStats = (
   return {
     retreatCount: aggregate.retreatCount + next.retreatCount,
     advanceCount: aggregate.advanceCount + next.advanceCount,
+    prepareTransitionCount:
+      aggregate.prepareTransitionCount + next.prepareTransitionCount,
     eventsProcessed: aggregate.eventsProcessed + next.eventsProcessed,
     nonConflictingRunCount:
       aggregate.nonConflictingRunCount + next.nonConflictingRunCount,

@@ -23,7 +23,6 @@ import {
   type DeleteHandlerDeps,
 } from "./internals/delete-handler";
 import {
-  CUSTOM_EVENT_AGENT,
   DEFAULT_INTEGRATION_SCAN_BUDGET,
   formatPlaceholderId,
   ItemTable,
@@ -218,6 +217,7 @@ export class EgWalkerEngine {
   private textEditor: TransientUtf16RopeEditor | null = null;
   private retreatCount = 0;
   private advanceCount = 0;
+  private prepareTransitionCount = 0;
   private nonConflictingRunCount = 0;
   private fullReplayCount = 0;
   private peakSequenceRecordCount = 0;
@@ -595,8 +595,11 @@ export class EgWalkerEngine {
    * document, so a smaller batch edits the rope directly, as single events
    * do. `firstLocalVersion`, when given, is the local version of
    * `events[0]`: the batch occupies consecutive local versions, as the events
-   * the caller just appended do, so no ID is looked up. Should a batch throw,
-   * the engine is left mid-transition, as before, and the caller rebuilds it.
+   * the caller just appended do, so no ID is looked up. Consecutive sole-parent
+   * scalar inserts are absorbed by {@link extendObjectInsertRun} into one
+   * typed-run mutation, as cold replay does when transformed operations are
+   * not collected. Should a batch throw, the engine is left mid-transition, as
+   * before, and the caller rebuilds it.
    */
   applyEventBatch(
     events: ReadonlyArray<Pick<GraphEvent, "id" | "operation">>,
@@ -607,7 +610,7 @@ export class EgWalkerEngine {
     if (firstLocalVersion !== undefined) {
       this.assertBatchLocalVersions(events, firstLocalVersion);
     }
-    // A single-event apply leaves no insert tail to continue.
+    // Clear any stale insert tail from a prior batch; this batch rebuilds it.
     this.objectInsertTail = null;
     this.objectInsertNextPrepareIndex = -1;
     const editor =
@@ -616,14 +619,30 @@ export class EgWalkerEngine {
         : null;
     this.textEditor = editor;
     try {
+      const localVersions = new Array<number>(events.length);
       for (let index = 0; index < events.length; index++) {
-        const event = events[index]!;
-        const localVersion =
+        localVersions[index] =
           firstLocalVersion === undefined
-            ? this.requireLocalVersion(event.id)
+            ? this.requireLocalVersion(events[index]!.id)
             : firstLocalVersion + index;
+      }
+      let index = 0;
+      while (index < events.length) {
+        const localVersion = localVersions[index]!;
         this.registerIncrementalEvent(localVersion);
-        this.processEvent(localVersion, event.operation, false);
+        this.processEvent(localVersion, events[index]!.operation, false);
+        index++;
+        const nextIndex = this.extendObjectInsertRun(
+          localVersions,
+          (eventIndex) => events[eventIndex]!.operation,
+          index,
+          localVersion,
+          graph,
+        );
+        while (index < nextIndex) {
+          this.registerIncrementalEvent(localVersions[index]!);
+          index++;
+        }
       }
       this.flushPendingInsert();
     } finally {
@@ -807,6 +826,7 @@ export class EgWalkerEngine {
     return {
       retreatCount: this.retreatCount,
       advanceCount: this.advanceCount,
+      prepareTransitionCount: this.prepareTransitionCount,
       eventsProcessed: this.processedEventCount,
       nonConflictingRunCount: this.nonConflictingRunCount,
       fullReplayCount: this.fullReplayCount,
@@ -833,6 +853,7 @@ export class EgWalkerEngine {
   restoreStats(stats: EngineStats): void {
     this.retreatCount = stats.retreatCount;
     this.advanceCount = stats.advanceCount;
+    this.prepareTransitionCount = stats.prepareTransitionCount;
     this.processedEventCount = stats.eventsProcessed;
     this.nonConflictingRunCount = stats.nonConflictingRunCount;
     this.fullReplayCount = stats.fullReplayCount;
@@ -1051,6 +1072,7 @@ export class EgWalkerEngine {
     this.pendingInsert.reset();
     this.retreatCount = 0;
     this.advanceCount = 0;
+    this.prepareTransitionCount = 0;
     this.nonConflictingRunCount = 0;
     this.fullReplayCount = 0;
     const graphFrontier = state.graph.getFrontier();
@@ -1205,11 +1227,12 @@ export class EgWalkerEngine {
    *
    * The ordinary per-event path already coalesces these events into one CRDT
    * record, but still updates the ranked sequence and allocates replay
-   * bookkeeping once per scalar. Cold and checkpoint replay do not return
-   * transformed operations, so validate the whole suffix first and extend
-   * the shared record once. EventItemIndex resolves every skipped canonical
-   * ID through the run interval and RecordSplitter materializes interior
-   * anchors only if a later branch or delete needs them.
+   * bookkeeping once per scalar. Cold replay, checkpoint replay, and
+   * {@link applyEventBatch} do not return transformed operations, so validate
+   * the whole suffix first and extend the shared record once. EventItemIndex
+   * resolves every skipped canonical ID through the run interval and
+   * RecordSplitter materializes interior anchors only if a later branch or
+   * delete needs them.
    *
    * The batch path must mirror {@link applyInsert}'s coalescing gate, so
    * that deferred typed-run spans stay identical to eager per-event records:
@@ -1337,6 +1360,7 @@ export class EgWalkerEngine {
       this.currentVersion,
       target,
     );
+    this.prepareTransitionCount++;
     this.beginPrepareTransition();
     try {
       for (let range = 0; range < transition.retreatRangeCount; range++) {
@@ -1364,14 +1388,23 @@ export class EgWalkerEngine {
    * of local versions, as {@link togglePackedRange} does over packed
    * offsets, and return how many of this engine's events, inserts and
    * deletes, the range holds.
+   *
+   * Insert spans use {@link EventGraph.keystrokeRunAtLocalVersion} so a
+   * contiguous canonical ID run is discovered from the ID-run index instead
+   * of re-checking agent and sequence on every local version.
    */
   private toggleObjectRange(start: number, end: number, delta: 1 | -1): number {
     const events = this.eventOrder;
     const graph = this.graph;
+    const keystrokes = this.keystrokeRun;
+    const limit = delta === 1 ? end : start - 1;
+    // A warm retained engine usually holds one contiguous insertion-rank run,
+    // so membership inside [start, end) is a range check once, not per event.
+    const dense = events.coversRange(start, end);
     let engineEvents = 0;
     let localVersion = delta === 1 ? start : end - 1;
     while (delta === 1 ? localVersion < end : localVersion >= start) {
-      if (!events.has(localVersion)) {
+      if (!dense && !events.has(localVersion)) {
         localVersion += delta;
         continue;
       }
@@ -1382,26 +1415,22 @@ export class EgWalkerEngine {
         continue;
       }
 
-      const agent =
-        graph.operationLengthAtLocalVersion(localVersion) === 1
-          ? graph.agentAt(localVersion)
-          : CUSTOM_EVENT_AGENT;
-      if (agent < 0) {
+      if (
+        !graph.keystrokeRunAtLocalVersion(
+          localVersion,
+          limit,
+          delta,
+          keystrokes,
+        )
+      ) {
         this.toggleInsertEvent(localVersion, delta);
         localVersion += delta;
         continue;
       }
-      const sequence = graph.sequenceAt(localVersion);
+      const { agent, sequence, limit: runLimit } = keystrokes;
       let length = 1;
       let scan = localVersion + delta;
-      while (
-        (delta === 1 ? scan < end : scan >= start) &&
-        events.has(scan) &&
-        graph.isInsertAtLocalVersion(scan) &&
-        graph.operationLengthAtLocalVersion(scan) === 1 &&
-        graph.agentAt(scan) === agent &&
-        graph.sequenceAt(scan) === sequence + length * delta
-      ) {
+      while (scan !== runLimit && (dense || events.has(scan))) {
         length++;
         scan += delta;
       }
@@ -1454,6 +1483,7 @@ export class EgWalkerEngine {
     rangeStart: number,
     rangeEnd: number,
   ): void {
+    this.prepareTransitionCount++;
     this.beginPrepareTransition();
     try {
       for (let range = 0; range < transition.retreatRangeCount; range++) {
@@ -1996,6 +2026,7 @@ export class EgWalkerEngine {
     this.pendingInsert.reset();
     this.retreatCount = 0;
     this.advanceCount = 0;
+    this.prepareTransitionCount = 0;
     this.nonConflictingRunCount = 0;
     this.fullReplayCount = 0;
     this.processedEventCount = 0;

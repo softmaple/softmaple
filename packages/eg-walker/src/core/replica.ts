@@ -55,6 +55,7 @@ import {
 } from "./internals/critical-cut-confirmation";
 import {
   assertRemoteEventWellFormed,
+  assertRemoteEventStructure,
   assertDocumentIndex,
   assertCodePointBoundary,
   assertWellFormedUtf16,
@@ -1172,21 +1173,29 @@ export class EgWalkerReplica {
       }
     }
 
-    const clonedEvents = events.map(cloneRemoteEvent);
     const graph = this.ensureEventGraph();
     const remoteEvents = this.ensureRemoteEvents();
     const isTopologicallyReady =
-      clonedEvents.length > 1 &&
-      isTopologicallyReadyBatch(clonedEvents, graph, remoteEvents.pendingCount);
+      events.length > 1 &&
+      isTopologicallyReadyBatch(events, graph, remoteEvents.pendingCount);
+    if (isTopologicallyReady) {
+      for (const event of events) {
+        assertRemoteEventStructure(event);
+        assertRemoteEventWellFormed(event);
+      }
+    }
+    const clonedEvents = isTopologicallyReady
+      ? null
+      : events.map(cloneRemoteEvent);
     const prepared = isTopologicallyReady
-      ? prepareKnownNewBatch(clonedEvents)
-      : prepareRemoteBatch(clonedEvents, graph, remoteEvents);
+      ? prepareKnownNewBatch(events)
+      : prepareRemoteBatch(clonedEvents!, graph, remoteEvents);
     if (prepared.candidates.length === 0) {
       return { results: prepared.results, operations: [] };
     }
 
     const candidateEvents = isTopologicallyReady
-      ? clonedEvents
+      ? events
       : prepared.candidates.map(({ event }) => event);
     if (
       prepared.candidates.length > 1 &&

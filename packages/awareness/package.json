@@ -198,7 +198,7 @@
     "@vitest/browser-playwright": "^4.1.10",
     "@vitest/coverage-v8": "^4.1.10",
     "chromatic": "^16.10.0",
-    "playwright": "^1.60.0",
+    "playwright": "catalog:",
     "react": "^19.2.6",
     "react-dom": "^19.2.6",
     "storybook": "^10.5.5",

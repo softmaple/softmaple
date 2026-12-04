@@ -2,6 +2,9 @@ packages:
   - "docs"
   - "apps/*"
   - "packages/*"
+catalog:
+  "@playwright/test": 1.65.2
+  playwright: 1.65.2
 allowBuilds:
   "@prisma/client": true
   "@prisma/engines": true

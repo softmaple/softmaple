@@ -13,7 +13,7 @@ permissions:
 jobs:
   e2e:
     name: Core product E2E
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 40
     environment: apps/web-e2e
     env:

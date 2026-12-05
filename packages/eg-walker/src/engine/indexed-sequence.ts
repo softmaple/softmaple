@@ -14,8 +14,15 @@ import {
   type SequenceTree,
 } from "./internals/indexed-sequence-node";
 import { OrderMaintenanceList } from "./internals/order-maintenance-list";
+import {
+  SequenceOpCategory,
+  emptySequenceOpStats,
+  type SequenceOpCategory as SequenceOpCategoryName,
+  type SequenceOpStats,
+} from "./internals/sequence-op-stats";
 
 export type { IndexedSequenceItem } from "./internals/indexed-sequence-node";
+export type { SequenceOpStats } from "./internals/sequence-op-stats";
 
 /**
  * Sentinel thrown by the ranked B-tree's prepare/effect index lookups when
@@ -73,6 +80,30 @@ export class IndexedSequence<T extends IndexedSequenceItem<T>> {
   private tree: SequenceTree = { live: true };
   private readonly leafOrder = new OrderMaintenanceList<LeafNode<T>>();
   private structuralOperationCount = 0;
+  /**
+   * When false (default), {@link bump} only updates the historical aggregate
+   * so primary timing runs match Phase 6 overhead. Attribution benches call
+   * {@link enableSequenceOpProfiling}.
+   */
+  private sequenceOpProfiling = false;
+  private mutableSequenceOpStats = {
+    leafLocate: 0,
+    cursorHit: 0,
+    cursorMiss: 0,
+    rootToLeaf: 0,
+    ancestorWalk: 0,
+    neighborLeaf: 0,
+    weightRefresh: 0,
+    weightNoOp: 0,
+    weightPropagate: 0,
+    recordInsert: 0,
+    recordUpdate: 0,
+    leafSplit: 0,
+    positionScan: 0,
+    findByRecordIndex: 0,
+    weightIndexLookup: 0,
+    weightedNeighborScan: 0,
+  };
   private weightUpdateGeneration = 0;
   private weightUpdateActive = false;
   /** Leaves whose weights changed in the open batch; see {@link beginWeightBatch}. */
@@ -144,10 +175,77 @@ export class IndexedSequence<T extends IndexedSequenceItem<T>> {
     );
   }
 
+  getSequenceOpStats(): SequenceOpStats {
+    const stats = this.mutableSequenceOpStats;
+    return {
+      leafLocate: stats.leafLocate,
+      cursorHit: stats.cursorHit,
+      cursorMiss: stats.cursorMiss,
+      rootToLeaf: stats.rootToLeaf,
+      ancestorWalk: stats.ancestorWalk,
+      neighborLeaf: stats.neighborLeaf,
+      weightRefresh: stats.weightRefresh,
+      weightNoOp: stats.weightNoOp,
+      weightPropagate: stats.weightPropagate,
+      recordInsert: stats.recordInsert,
+      recordUpdate: stats.recordUpdate,
+      leafSplit: stats.leafSplit,
+      positionScan: stats.positionScan,
+      findByRecordIndex: stats.findByRecordIndex,
+      weightIndexLookup: stats.weightIndexLookup,
+      weightedNeighborScan: stats.weightedNeighborScan,
+    };
+  }
+
+  /** Enable fine-grained {@link SequenceOpStats}; off by default for timing. */
+  enableSequenceOpProfiling(): void {
+    this.sequenceOpProfiling = true;
+  }
+
   restoreStructuralOperationCount(count: number): void {
     this.structuralOperationCount = count;
     if (this.maintainOrder) {
       this.leafOrder.restoreStructuralOperationCount(0);
+    }
+  }
+
+  restoreSequenceOpStats(stats: SequenceOpStats): void {
+    const target = this.mutableSequenceOpStats;
+    target.leafLocate = stats.leafLocate;
+    target.cursorHit = stats.cursorHit;
+    target.cursorMiss = stats.cursorMiss;
+    target.rootToLeaf = stats.rootToLeaf;
+    target.ancestorWalk = stats.ancestorWalk;
+    target.neighborLeaf = stats.neighborLeaf;
+    target.weightRefresh = stats.weightRefresh;
+    target.weightNoOp = stats.weightNoOp;
+    target.weightPropagate = stats.weightPropagate;
+    target.recordInsert = stats.recordInsert;
+    target.recordUpdate = stats.recordUpdate;
+    target.leafSplit = stats.leafSplit;
+    target.positionScan = stats.positionScan;
+    target.findByRecordIndex = stats.findByRecordIndex;
+    target.weightIndexLookup = stats.weightIndexLookup;
+    target.weightedNeighborScan = stats.weightedNeighborScan;
+  }
+
+  private bump(category: SequenceOpCategoryName, count = 1): void {
+    if (
+      category === SequenceOpCategory.CursorHit ||
+      category === SequenceOpCategory.CursorMiss ||
+      category === SequenceOpCategory.LeafLocate ||
+      category === SequenceOpCategory.FindByRecordIndex ||
+      category === SequenceOpCategory.WeightIndexLookup ||
+      category === SequenceOpCategory.WeightedNeighborScan
+    ) {
+      if (this.sequenceOpProfiling) {
+        this.mutableSequenceOpStats[category] += count;
+      }
+      return;
+    }
+    this.structuralOperationCount += count;
+    if (this.sequenceOpProfiling) {
+      this.mutableSequenceOpStats[category] += count;
     }
   }
 
@@ -284,16 +382,16 @@ export class IndexedSequence<T extends IndexedSequenceItem<T>> {
     const weights = leaf.weights;
     let effectIndex = 0;
     for (let offset = 0; offset < offsetInLeaf; offset++) {
-      this.structuralOperationCount++;
+      this.bump(SequenceOpCategory.PositionScan);
       effectIndex += weights[offset * WEIGHT_STRIDE + EFFECT_WEIGHT] ?? 0;
     }
 
     let current: IndexedNode<T> = leaf;
     while (current.parent) {
-      this.structuralOperationCount++;
+      this.bump(SequenceOpCategory.AncestorWalk);
       const parent: InternalNode<T> = current.parent;
       for (let index = 0; index < current.childIndex; index++) {
-        this.structuralOperationCount++;
+        this.bump(SequenceOpCategory.AncestorWalk);
         effectIndex += parent.children[index]?.effectSum ?? 0;
       }
       current = parent;
@@ -319,16 +417,16 @@ export class IndexedSequence<T extends IndexedSequenceItem<T>> {
     const weights = leaf.weights;
     let prepareIndex = 0;
     for (let offset = 0; offset <= offsetInLeaf; offset++) {
-      this.structuralOperationCount++;
+      this.bump(SequenceOpCategory.PositionScan);
       prepareIndex += weights[offset * WEIGHT_STRIDE + PREPARE_WEIGHT] ?? 0;
     }
 
     let current: IndexedNode<T> = leaf;
     while (current.parent) {
-      this.structuralOperationCount++;
+      this.bump(SequenceOpCategory.AncestorWalk);
       const parent: InternalNode<T> = current.parent;
       for (let index = 0; index < current.childIndex; index++) {
-        this.structuralOperationCount++;
+        this.bump(SequenceOpCategory.AncestorWalk);
         prepareIndex += parent.children[index]?.prepareSum ?? 0;
       }
       current = parent;
@@ -354,6 +452,7 @@ export class IndexedSequence<T extends IndexedSequenceItem<T>> {
     // Drop the reference so the retired tree can be collected.
     this.locatedLeaf = null;
     this.structuralOperationCount = 0;
+    this.restoreSequenceOpStats(emptySequenceOpStats());
   }
 
   resetFromRecords(records: ReadonlyArray<T>): void {
@@ -364,7 +463,7 @@ export class IndexedSequence<T extends IndexedSequenceItem<T>> {
   }
 
   insert(index: number, item: T): void {
-    this.structuralOperationCount++;
+    this.bump(SequenceOpCategory.RecordInsert);
     if (index < 0 || index > this.length) {
       throw new Error(`Insert index ${index} out of bounds`);
     }
@@ -406,7 +505,7 @@ export class IndexedSequence<T extends IndexedSequenceItem<T>> {
       return;
     }
 
-    this.structuralOperationCount++;
+    this.bump(SequenceOpCategory.RecordInsert);
     if (!this.root) {
       // At most LEAF_CAPACITY items cannot split the leaf; see `insert`.
       const leaf = createLeaf<T>(this.tree);
@@ -432,7 +531,7 @@ export class IndexedSequence<T extends IndexedSequenceItem<T>> {
       return false;
     }
 
-    this.structuralOperationCount++;
+    this.bump(SequenceOpCategory.RecordInsert);
     this.insertIntoLeaf(leaf, this.offsetInLeaf(leaf, anchor) + 1, item);
     return true;
   }
@@ -452,7 +551,7 @@ export class IndexedSequence<T extends IndexedSequenceItem<T>> {
   }
 
   updateItem(item: T): void {
-    this.structuralOperationCount++;
+    this.bump(SequenceOpCategory.RecordUpdate);
     const leaf = this.leafOf(item);
     if (leaf === null) {
       return;
@@ -537,9 +636,9 @@ export class IndexedSequence<T extends IndexedSequenceItem<T>> {
     if (!this.weightUpdateActive) {
       throw new Error("IndexedSequence weight batch is not open");
     }
-    this.structuralOperationCount++;
     const leaf = this.leafOf(item);
     if (leaf === null) {
+      this.bump(SequenceOpCategory.WeightNoOp);
       return;
     }
 
@@ -555,9 +654,11 @@ export class IndexedSequence<T extends IndexedSequenceItem<T>> {
     const effectDelta = newEffect - oldEffect;
     const anchorDelta = newAnchor - oldAnchor;
     if (prepareDelta === 0 && effectDelta === 0 && anchorDelta === 0) {
+      this.bump(SequenceOpCategory.WeightNoOp);
       return;
     }
 
+    this.bump(SequenceOpCategory.WeightRefresh);
     weights[base + PREPARE_WEIGHT] = newPrepare;
     weights[base + EFFECT_WEIGHT] = newEffect;
     weights[base + ANCHOR_WEIGHT] = newAnchor;
@@ -599,7 +700,7 @@ export class IndexedSequence<T extends IndexedSequenceItem<T>> {
       }
       while (current.length > 0) {
         for (const node of current) {
-          this.structuralOperationCount++;
+          this.bump(SequenceOpCategory.WeightPropagate);
           const prepareDelta = node.pendingPrepareDelta;
           const effectDelta = node.pendingEffectDelta;
           const anchorDelta = node.pendingAnchorDelta;
@@ -696,7 +797,7 @@ export class IndexedSequence<T extends IndexedSequenceItem<T>> {
     }
     this.assertDetached(inserted);
 
-    this.structuralOperationCount++;
+    this.bump(SequenceOpCategory.RecordInsert);
     const offset = this.offsetInLeaf(leaf, anchor);
     const weights = leaf.weights;
     const base = offset * WEIGHT_STRIDE;
@@ -889,9 +990,10 @@ export class IndexedSequence<T extends IndexedSequenceItem<T>> {
     kind: "prepare" | "anchor",
     nodePosition: number,
   ): number | null {
+    this.bump(SequenceOpCategory.WeightedNeighborScan);
     if (node.kind === "leaf") {
       for (let offset = start; offset < node.items.length; offset++) {
-        this.structuralOperationCount++;
+        this.bump(SequenceOpCategory.PositionScan);
         if (this.leafWeight(node, offset, kind) > 0) {
           return nodePosition + offset;
         }
@@ -902,7 +1004,7 @@ export class IndexedSequence<T extends IndexedSequenceItem<T>> {
     let remaining = start;
     let childPosition = nodePosition;
     for (let childIndex = 0; childIndex < node.children.length; childIndex++) {
-      this.structuralOperationCount++;
+      this.bump(SequenceOpCategory.RootToLeaf);
       const child = node.children[childIndex]!;
       if (remaining < child.size) {
         const local = this.findNextWeightedPosition(
@@ -921,7 +1023,7 @@ export class IndexedSequence<T extends IndexedSequenceItem<T>> {
           siblingIndex < node.children.length;
           siblingIndex++
         ) {
-          this.structuralOperationCount++;
+          this.bump(SequenceOpCategory.RootToLeaf);
           const sibling = node.children[siblingIndex]!;
           if (this.weightSum(sibling, kind) > 0) {
             return this.findFirstWeightedPosition(sibling, kind, childPosition);
@@ -942,13 +1044,14 @@ export class IndexedSequence<T extends IndexedSequenceItem<T>> {
     kind: "prepare",
     nodePosition: number,
   ): number | null {
+    this.bump(SequenceOpCategory.WeightedNeighborScan);
     if (node.kind === "leaf") {
       for (
         let offset = Math.min(end, node.items.length) - 1;
         offset >= 0;
         offset--
       ) {
-        this.structuralOperationCount++;
+        this.bump(SequenceOpCategory.PositionScan);
         if (this.leafWeight(node, offset, kind) > 0) {
           return nodePosition + offset;
         }
@@ -959,7 +1062,7 @@ export class IndexedSequence<T extends IndexedSequenceItem<T>> {
     let remaining = Math.min(end, node.size);
     let childPosition = nodePosition;
     for (let childIndex = 0; childIndex < node.children.length; childIndex++) {
-      this.structuralOperationCount++;
+      this.bump(SequenceOpCategory.RootToLeaf);
       const child = node.children[childIndex]!;
       if (remaining <= child.size) {
         const local = this.findPreviousWeightedPosition(
@@ -977,7 +1080,7 @@ export class IndexedSequence<T extends IndexedSequenceItem<T>> {
           siblingIndex >= 0;
           siblingIndex--
         ) {
-          this.structuralOperationCount++;
+          this.bump(SequenceOpCategory.RootToLeaf);
           const sibling = node.children[siblingIndex]!;
           childPosition -= sibling.size;
           if (this.weightSum(sibling, kind) > 0) {
@@ -997,9 +1100,10 @@ export class IndexedSequence<T extends IndexedSequenceItem<T>> {
     kind: "prepare" | "anchor",
     nodePosition: number,
   ): number | null {
+    this.bump(SequenceOpCategory.WeightedNeighborScan);
     if (node.kind === "leaf") {
       for (let offset = 0; offset < node.items.length; offset++) {
-        this.structuralOperationCount++;
+        this.bump(SequenceOpCategory.PositionScan);
         if (this.leafWeight(node, offset, kind) > 0) {
           return nodePosition + offset;
         }
@@ -1009,7 +1113,7 @@ export class IndexedSequence<T extends IndexedSequenceItem<T>> {
 
     let childPosition = nodePosition;
     for (const child of node.children) {
-      this.structuralOperationCount++;
+      this.bump(SequenceOpCategory.RootToLeaf);
       if (this.weightSum(child, kind) > 0) {
         return this.findFirstWeightedPosition(child, kind, childPosition);
       }
@@ -1023,9 +1127,10 @@ export class IndexedSequence<T extends IndexedSequenceItem<T>> {
     kind: "prepare",
     nodePosition: number,
   ): number | null {
+    this.bump(SequenceOpCategory.WeightedNeighborScan);
     if (node.kind === "leaf") {
       for (let offset = node.items.length - 1; offset >= 0; offset--) {
-        this.structuralOperationCount++;
+        this.bump(SequenceOpCategory.PositionScan);
         if (this.leafWeight(node, offset, kind) > 0) {
           return nodePosition + offset;
         }
@@ -1035,7 +1140,7 @@ export class IndexedSequence<T extends IndexedSequenceItem<T>> {
 
     let childPosition = nodePosition + node.size;
     for (let index = node.children.length - 1; index >= 0; index--) {
-      this.structuralOperationCount++;
+      this.bump(SequenceOpCategory.RootToLeaf);
       const child = node.children[index]!;
       childPosition -= child.size;
       if (this.weightSum(child, kind) > 0) {
@@ -1090,6 +1195,7 @@ export class IndexedSequence<T extends IndexedSequenceItem<T>> {
   private offsetInLeaf(leaf: LeafNode<T>, item: T): number {
     const items = leaf.items;
     for (let offset = 0; offset < items.length; offset++) {
+      this.bump(SequenceOpCategory.LeafLocate);
       if (items[offset] === item) {
         return offset;
       }
@@ -1121,7 +1227,10 @@ export class IndexedSequence<T extends IndexedSequenceItem<T>> {
       offset = items.length - 1;
     }
     if (offset < 0) {
+      this.bump(SequenceOpCategory.CursorMiss);
       offset = this.offsetInLeaf(leaf, item);
+    } else {
+      this.bump(SequenceOpCategory.CursorHit);
     }
     this.locatedLeaf = leaf;
     this.locatedOffset = offset;
@@ -1132,13 +1241,13 @@ export class IndexedSequence<T extends IndexedSequenceItem<T>> {
   private leafAfter(leaf: LeafNode<T>): LeafNode<T> | null {
     let node: IndexedNode<T> = leaf;
     while (node.parent !== null) {
-      this.structuralOperationCount++;
+      this.bump(SequenceOpCategory.NeighborLeaf);
       const sibling: IndexedNode<T> | undefined =
         node.parent.children[node.childIndex + 1];
       if (sibling !== undefined) {
         let descendant: IndexedNode<T> = sibling;
         while (descendant.kind === "internal") {
-          this.structuralOperationCount++;
+          this.bump(SequenceOpCategory.NeighborLeaf);
           descendant = descendant.children[0]!;
         }
         return descendant;
@@ -1174,7 +1283,7 @@ export class IndexedSequence<T extends IndexedSequenceItem<T>> {
       return true;
     }
 
-    this.structuralOperationCount++;
+    this.bump(SequenceOpCategory.RecordInsert);
     this.insertManyIntoLeaf(leaf, offset, items);
     return true;
   }
@@ -1247,7 +1356,7 @@ export class IndexedSequence<T extends IndexedSequenceItem<T>> {
   }
 
   private splitLeaf(leaf: LeafNode<T>): void {
-    this.structuralOperationCount++;
+    this.bump(SequenceOpCategory.LeafSplit);
     const midpoint = Math.ceil(leaf.items.length / 2);
     const sibling = createLeaf<T>(
       this.tree,
@@ -1287,7 +1396,7 @@ export class IndexedSequence<T extends IndexedSequenceItem<T>> {
   }
 
   private splitInternal(node: InternalNode<T>): void {
-    this.structuralOperationCount++;
+    this.bump(SequenceOpCategory.LeafSplit);
     const midpoint = Math.ceil(node.children.length / 2);
     const movedChildren = node.children.splice(midpoint);
 
@@ -1348,6 +1457,7 @@ export class IndexedSequence<T extends IndexedSequenceItem<T>> {
     readonly leaf: LeafNode<T>;
     readonly offset: number;
   } {
+    this.bump(SequenceOpCategory.FindByRecordIndex);
     if (!this.root || index < 0 || index >= this.root.size) {
       throw new Error(`Index ${index} out of bounds`);
     }
@@ -1357,7 +1467,7 @@ export class IndexedSequence<T extends IndexedSequenceItem<T>> {
     while (node.kind === "internal") {
       let child: IndexedNode<T> | undefined;
       for (const candidate of node.children) {
-        this.structuralOperationCount++;
+        this.bump(SequenceOpCategory.RootToLeaf);
         if (remaining < candidate.size) {
           child = candidate;
           break;
@@ -1383,7 +1493,7 @@ export class IndexedSequence<T extends IndexedSequenceItem<T>> {
 
     let node = this.root;
     while (node.kind === "internal") {
-      this.structuralOperationCount++;
+      this.bump(SequenceOpCategory.RootToLeaf);
       const child = node.children[node.children.length - 1];
       if (!child) {
         throw new Error("Encountered empty internal node");
@@ -1399,11 +1509,11 @@ export class IndexedSequence<T extends IndexedSequenceItem<T>> {
     let current: IndexedNode<T> = node;
 
     while (current.parent) {
-      this.structuralOperationCount++;
+      this.bump(SequenceOpCategory.AncestorWalk);
       const parent = current.parent;
       const childIndex = current.childIndex;
       for (let index = 0; index < childIndex; index++) {
-        this.structuralOperationCount++;
+        this.bump(SequenceOpCategory.AncestorWalk);
         position += parent.children[index]?.size ?? 0;
       }
       current = parent;
@@ -1427,7 +1537,7 @@ export class IndexedSequence<T extends IndexedSequenceItem<T>> {
     while (node.kind === "internal") {
       let child: IndexedNode<T> | undefined;
       for (const candidate of node.children) {
-        this.structuralOperationCount++;
+        this.bump(SequenceOpCategory.RootToLeaf);
         if (remaining <= candidate.size) {
           child = candidate;
           break;
@@ -1442,7 +1552,7 @@ export class IndexedSequence<T extends IndexedSequenceItem<T>> {
     }
 
     for (let offset = 0; offset < remaining; offset++) {
-      this.structuralOperationCount++;
+      this.bump(SequenceOpCategory.PositionScan);
       total += this.leafWeight(node, offset, kind);
     }
 
@@ -1462,6 +1572,7 @@ export class IndexedSequence<T extends IndexedSequenceItem<T>> {
     allowEnd: boolean,
     kind: WeightKind,
   ): { readonly position: number; readonly offsetInRecord: number } {
+    this.bump(SequenceOpCategory.WeightIndexLookup);
     if (index < 0) {
       throw new IndexOutOfRangeError(`Index ${index} out of bounds`);
     }
@@ -1487,7 +1598,7 @@ export class IndexedSequence<T extends IndexedSequenceItem<T>> {
     while (node.kind === "internal") {
       let child: IndexedNode<T> | undefined;
       for (const candidate of node.children) {
-        this.structuralOperationCount++;
+        this.bump(SequenceOpCategory.RootToLeaf);
         const childSum = this.weightSum(candidate, kind);
         if (remaining < childSum) {
           child = candidate;
@@ -1509,7 +1620,7 @@ export class IndexedSequence<T extends IndexedSequenceItem<T>> {
     }
 
     for (let offset = 0; offset < node.items.length; offset++) {
-      this.structuralOperationCount++;
+      this.bump(SequenceOpCategory.PositionScan);
       const weight = this.leafWeight(node, offset, kind);
       if (remaining < weight) {
         const item = node.items[offset];
@@ -1566,7 +1677,7 @@ export class IndexedSequence<T extends IndexedSequenceItem<T>> {
   ): void {
     let current: IndexedNode<T> | null = start;
     while (current) {
-      this.structuralOperationCount++;
+      this.bump(SequenceOpCategory.WeightPropagate);
       current.size += sizeDelta;
       current.prepareSum += prepareDelta;
       current.effectSum += effectDelta;

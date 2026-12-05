@@ -77,6 +77,11 @@ import {
   type GenerateOptions,
   type OrdinaryDeleteSegmentationMode,
 } from "../engine/eg-walker-engine";
+import {
+  addSequenceOpStats,
+  emptySequenceOpStats,
+  type SequenceOpStats,
+} from "../engine/internals/sequence-op-stats";
 import type {
   CompactEngineSequenceRecords,
   EngineSequenceRecord,
@@ -304,6 +309,11 @@ interface ReplicaConstructorOptions {
    * Allow typed-run extension onto segmented ordinary records during replay.
    */
   readonly experimentalSegmentedTypedRunExtension?: boolean;
+  /**
+   * Enable fine-grained sequence-op attribution. Defaults to `false`.
+   * See {@link GenerateOptions.diagnoseSequenceOps}.
+   */
+  readonly diagnoseSequenceOps?: boolean;
 }
 
 /**
@@ -520,6 +530,7 @@ export class EgWalkerReplica {
   private readonly partialReplayer = new PartialReplayManager();
   private readonly ordinaryDeleteSegmentation: OrdinaryDeleteSegmentationMode;
   private readonly experimentalSegmentedTypedRunExtension: boolean;
+  private readonly diagnoseSequenceOps: boolean;
 
   constructor(
     private readonly replicaId: string,
@@ -540,6 +551,7 @@ export class EgWalkerReplica {
       resolveReplicaOrdinaryDeleteSegmentation(options);
     this.experimentalSegmentedTypedRunExtension =
       options.experimentalSegmentedTypedRunExtension === true;
+    this.diagnoseSequenceOps = options.diagnoseSequenceOps === true;
     this.restoredSequenceRecords = options.restoredSequenceRecords ?? null;
     this.restoredDeleteTargets = options.restoredDeleteTargets ?? null;
     this.engine = options.restoredEngine ?? null;
@@ -1684,6 +1696,11 @@ export class EgWalkerReplica {
     readonly fugueRotations: number;
     readonly fugueRebuilds: number;
     readonly sequenceTreeOperations: number;
+    /**
+     * Lifetime fine-grained document-sequence counters across retired and
+     * live engines. See {@link EngineStats.sequenceOpStats}.
+     */
+    readonly lifetimeSequenceOpStats: SequenceOpStats;
     /** Events the replay engines replayed: the nonlinear part of a cold replay. */
     readonly engineEventsProcessed: number;
     readonly recordSplitCount: number;
@@ -1719,6 +1736,8 @@ export class EgWalkerReplica {
       lifetimeAdvances: lifetimeStats?.advanceCount ?? 0,
       lifetimeSequenceTreeOperations:
         lifetimeStats?.sequenceTreeOperations ?? 0,
+      lifetimeSequenceOpStats:
+        lifetimeStats?.sequenceOpStats ?? emptySequenceOpStats(),
       lifetimeIntegrationProbeCount: lifetimeStats?.integrationProbeCount ?? 0,
       lifetimeFugueComparisons: lifetimeStats?.fugueComparisons ?? 0,
       lifetimeFugueMarkerOperations: lifetimeStats?.fugueMarkerOperations ?? 0,
@@ -1786,6 +1805,7 @@ export class EgWalkerReplica {
       ordinaryDeleteSegmentation: this.ordinaryDeleteSegmentation,
       experimentalSegmentedTypedRunExtension:
         this.experimentalSegmentedTypedRunExtension,
+      diagnoseSequenceOps: this.diagnoseSequenceOps,
     };
   }
 
@@ -4173,6 +4193,10 @@ const mergeEngineStats = (
     fugueRebuilds: aggregate.fugueRebuilds + next.fugueRebuilds,
     sequenceTreeOperations:
       aggregate.sequenceTreeOperations + next.sequenceTreeOperations,
+    sequenceOpStats: addSequenceOpStats(
+      aggregate.sequenceOpStats,
+      next.sequenceOpStats,
+    ),
     recordSplitCount: aggregate.recordSplitCount + next.recordSplitCount,
     recordSplitByReason: {
       concurrentInsert:

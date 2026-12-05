@@ -5,6 +5,7 @@ import type { RunItemNode } from "./event-item-index";
 import type { IndexedSequenceItem, LeafNode } from "./indexed-sequence-node";
 import type { RecordContent } from "./record-content";
 import type { PlaceholderPhysicalSlice } from "./segmented-placeholder";
+import type { SequenceOpStats } from "./sequence-op-stats";
 
 export const PLACEHOLDER_EVENT_ID = "__placeholder__";
 export const PLACEHOLDER_ID_PREFIX = "__placeholder__:";
@@ -200,6 +201,13 @@ export interface EngineStats {
   readonly fugueRebuilds: number;
   readonly sequenceTreeOperations: number;
   /**
+   * Fine-grained breakdown of document-sequence structural work. Categories
+   * are documented on {@link SequenceOpStats}. Diagnostic-only counters
+   * (`leafLocate`, `cursorHit`, `cursorMiss`) are included here but are not
+   * part of {@link sequenceTreeOperations}.
+   */
+  readonly sequenceOpStats: SequenceOpStats;
+  /**
    * Records split in two: where a concurrent insert or delete lands inside a
    * run-length record, or where a retreat or advance isolates part of one.
    */
@@ -292,6 +300,13 @@ export interface GenerateOptions {
    * non-`off` {@link ordinaryDeleteSegmentation} backend to matter.
    */
   readonly experimentalSegmentedTypedRunExtension?: boolean;
+  /**
+   * Diagnostic: enable fine-grained {@link EngineStats.sequenceOpStats}
+   * collection on the document sequence. Defaults to `false` so primary
+   * timing runs keep Phase-6-comparable overhead; attribution benches set
+   * this when they need the categorized breakdown.
+   */
+  readonly diagnoseSequenceOps?: boolean;
 }
 
 /**

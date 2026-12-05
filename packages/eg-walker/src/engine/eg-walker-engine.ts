@@ -60,6 +60,7 @@ import {
 } from "./internals/record-content";
 import { RecordSplitter } from "./internals/record-splitter";
 import { CompactOrdinaryVisibilityState } from "./internals/compact-ordinary-visibility";
+import { emptySequenceOpStats } from "./internals/sequence-op-stats";
 import {
   SegmentedPlaceholderState,
   type VisibilityStateBackend,
@@ -882,6 +883,7 @@ export class EgWalkerEngine {
         this.sequence.getStructuralOperationCount() +
         fugueStats.markerTreeOperations +
         this.segmentedPlaceholderStructuralOperationCount(),
+      sequenceOpStats: this.sequence.getSequenceOpStats(),
       recordSplitCount: this.recordSplitCount,
       recordSplitByReason: { ...this.recordSplitByReason },
       prepareToggleCount: this.prepareToggleCount,
@@ -918,6 +920,9 @@ export class EgWalkerEngine {
     this.sequence.restoreStructuralOperationCount(
       stats.sequenceTreeOperations -
         this.segmentedPlaceholderStructuralOperationCount(),
+    );
+    this.sequence.restoreSequenceOpStats(
+      stats.sequenceOpStats ?? emptySequenceOpStats(),
     );
     this.recordSplitCount = stats.recordSplitCount;
     this.recordSplitByReason = { ...stats.recordSplitByReason };
@@ -2247,6 +2252,9 @@ export class EgWalkerEngine {
       resolveOrdinaryDeleteSegmentation(options);
     this.experimentalSegmentedTypedRunExtension =
       options.experimentalSegmentedTypedRunExtension === true;
+    if (options.diagnoseSequenceOps === true) {
+      this.sequence.enableSequenceOpProfiling();
+    }
     this.integrationScanProbes = 0;
     this.objectInsertTail = null;
     this.objectInsertNextPrepareIndex = -1;

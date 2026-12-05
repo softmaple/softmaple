@@ -286,6 +286,12 @@ export interface GenerateOptions {
    * production paths without new wall-clock evidence.
    */
   readonly experimentalSegmentedOrdinaryDeletes?: boolean;
+  /**
+   * Experimental: allow typed-run extension onto ordinary records that already
+   * carry segmented delete/effect state. Defaults to `false`. Requires a
+   * non-`off` {@link ordinaryDeleteSegmentation} backend to matter.
+   */
+  readonly experimentalSegmentedTypedRunExtension?: boolean;
 }
 
 /**

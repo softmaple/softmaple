@@ -181,6 +181,39 @@ describe("Phase 5 delete segmentation", () => {
   });
 });
 
+describe("Phase 6 segmented typed-run extension", () => {
+  it("extends a partially deleted compact run without deleteIsolate", () => {
+    const events: GraphEvent[] = [
+      ...typedEvents("alice", 0, "abcd"),
+      {
+        id: "alice:4",
+        parentVersion: new Set(["alice:3"]),
+        operation: { type: OPERATION_TYPE.DELETE, index: 1, length: 1 },
+        timestamp: 4,
+      },
+      {
+        id: "alice:5",
+        parentVersion: new Set(["alice:4"]),
+        operation: { type: OPERATION_TYPE.INSERT, index: 3, text: "e" },
+        timestamp: 5,
+      },
+    ];
+
+    const compact = new EgWalkerEngine().generate(events, "", {
+      eventOrder: events,
+      ordinaryDeleteSegmentation: OrdinaryDeleteSegmentation.Compact,
+      experimentalSegmentedTypedRunExtension: true,
+    });
+    const control = new EgWalkerEngine().generate(events, "", {
+      eventOrder: events,
+    });
+
+    expect(compact.text).toBe(control.text);
+    expect(compact.text).toBe("acde");
+    expect(compact.stats.recordSplitByReason.deleteIsolate).toBe(0);
+  });
+});
+
 describe("Phase 6 compact ordinary delete segmentation", () => {
   it("matches treap text and avoids deleteIsolate", () => {
     const events: GraphEvent[] = [

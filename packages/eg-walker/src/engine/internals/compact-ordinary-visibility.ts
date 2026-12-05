@@ -23,17 +23,54 @@ export class CompactOrdinaryVisibilityState<Owner extends object> {
   private structuralOperationCount = 0;
   private nextSegmentSerial: number;
 
+  private contentLength: number;
+
   constructor(
-    readonly length: number,
+    length: number,
     initialSegmentId: EventId,
     private readonly allocateSegmentId: () => EventId,
   ) {
     if (!Number.isSafeInteger(length) || length <= 0) {
       throw new Error(`Invalid compact visibility length ${length}`);
     }
+    this.contentLength = length;
     this.ends.push(length);
     this.segmentIds.push(initialSegmentId);
     this.nextSegmentSerial = 1;
+  }
+
+  get length(): number {
+    return this.contentLength;
+  }
+
+  /**
+   * Grow the logical content span when a typed-run extension appends units.
+   * New units start prepare-visible and effect-visible.
+   */
+  extendContentLength(additionalLength: number): void {
+    if (!Number.isSafeInteger(additionalLength) || additionalLength <= 0) {
+      throw new Error(`Invalid compact extension length ${additionalLength}`);
+    }
+    const oldLength = this.contentLength;
+    const last = this.covers.length - 1;
+    if (this.covers[last] === 0 && this.effectVisible[last] === true) {
+      this.ends[last] = oldLength + additionalLength;
+      this.structuralOperationCount++;
+    } else {
+      this.starts.push(oldLength);
+      this.ends.push(oldLength + additionalLength);
+      this.covers.push(0);
+      this.effectVisible.push(true);
+      this.segmentIds.push(this.allocateSegmentId());
+      this.structuralOperationCount++;
+    }
+    this.contentLength = oldLength + additionalLength;
+    for (const slice of this.slices) {
+      if (slice.end === oldLength) {
+        slice.setEnd(this.contentLength);
+        this.refreshSlice(slice);
+      }
+    }
   }
 
   get prepareLength(): number {

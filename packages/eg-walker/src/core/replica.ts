@@ -70,9 +70,12 @@ import {
 import { LinearEventBatch } from "../graph/internals/packed-linear-chain";
 import {
   EgWalkerEngine,
+  OrdinaryDeleteSegmentation,
   type DeleteTargetRecord,
   type EngineRecoveryState,
   type EngineStats,
+  type GenerateOptions,
+  type OrdinaryDeleteSegmentationMode,
 } from "../engine/eg-walker-engine";
 import type {
   CompactEngineSequenceRecords,
@@ -288,6 +291,15 @@ interface ReplicaConstructorOptions {
   readonly restoredDeleteTargets?: ReadonlyArray<DeleteTargetRecord>;
   readonly restoredEngine?: EgWalkerEngine;
   readonly restoredCheckpoints?: ReadonlyArray<CriticalCheckpointSnapshot>;
+  /**
+   * Experimental ordinary-record delete segmentation backend for engine
+   * replay. Defaults to `"off"`. See {@link GenerateOptions.ordinaryDeleteSegmentation}.
+   */
+  readonly ordinaryDeleteSegmentation?: OrdinaryDeleteSegmentationMode;
+  /**
+   * Alias for `ordinaryDeleteSegmentation: "treap"` when that field is omitted.
+   */
+  readonly experimentalSegmentedOrdinaryDeletes?: boolean;
 }
 
 /**
@@ -502,6 +514,7 @@ export class EgWalkerReplica {
     this.criticalAnalyzer,
   );
   private readonly partialReplayer = new PartialReplayManager();
+  private readonly ordinaryDeleteSegmentation: OrdinaryDeleteSegmentationMode;
 
   constructor(
     private readonly replicaId: string,
@@ -518,6 +531,8 @@ export class EgWalkerReplica {
     this.documentCache = restoredDocument;
     this.initialText = initialText;
     this.deferLocalReplay = options.deferLocalReplay ?? false;
+    this.ordinaryDeleteSegmentation =
+      resolveReplicaOrdinaryDeleteSegmentation(options);
     this.restoredSequenceRecords = options.restoredSequenceRecords ?? null;
     this.restoredDeleteTargets = options.restoredDeleteTargets ?? null;
     this.engine = options.restoredEngine ?? null;
@@ -1759,6 +1774,12 @@ export class EgWalkerReplica {
     };
   }
 
+  private engineGenerateOptions(): GenerateOptions {
+    return {
+      ordinaryDeleteSegmentation: this.ordinaryDeleteSegmentation,
+    };
+  }
+
   private ensureEventGraph(): EventGraph {
     if (this.eventGraph !== null) {
       return this.eventGraph;
@@ -2092,7 +2113,10 @@ export class EgWalkerReplica {
         graph,
         anchor.checkpoint,
         this.currentVersion,
-        { collectTransformedOperations: false },
+        {
+          ...this.engineGenerateOptions(),
+          collectTransformedOperations: false,
+        },
       ).engine;
     } else {
       restoredEngine = EgWalkerEngine.fromRecoveryState(anchor.state, graph);
@@ -2407,6 +2431,7 @@ export class EgWalkerReplica {
           sectionEnd,
         );
         const engine = new EgWalkerEngine();
+        const engineOptions = this.engineGenerateOptions();
         const generated = Number.isFinite(chunking.engineEvents)
           ? yield* engine.generatePackedSectionRangeSteps(
               plan,
@@ -2416,6 +2441,7 @@ export class EgWalkerReplica {
               baseVersion,
               this.documentBuffer,
               chunking.engineEvents,
+              engineOptions,
             )
           : engine.generatePackedSectionRange(
               plan,
@@ -2424,6 +2450,7 @@ export class EgWalkerReplica {
               graph,
               baseVersion,
               this.documentBuffer,
+              engineOptions,
             );
         this.documentBuffer = generated.textBuffer;
         this.documentCache = null;
@@ -2899,6 +2926,7 @@ export class EgWalkerReplica {
       const engine = new EgWalkerEngine();
       const eventOrder = graph.getBranchPreservingTopologicalOrder();
       const generated = engine.generate(eventOrder, this.initialText, {
+        ...this.engineGenerateOptions(),
         eventGraph: graph,
         eventOrder,
       });
@@ -3444,6 +3472,7 @@ export class EgWalkerReplica {
         graph,
         version,
         document,
+        this.engineGenerateOptions(),
       );
       document = generated.textBuffer;
       this.retiredEngineStats = mergeEngineStats(
@@ -3473,6 +3502,7 @@ export class EgWalkerReplica {
       graph,
       version,
       document,
+      this.engineGenerateOptions(),
     );
     engine.preparePackedRetention(plan, engineSection, plan.sectionCount);
     return {
@@ -3540,6 +3570,7 @@ export class EgWalkerReplica {
         sections[groupEnd - 1]!.end,
       );
       const generated = new EgWalkerEngine().generate(events, "", {
+        ...this.engineGenerateOptions(),
         initialVersion: section.baseFrontier,
         initialTextBuffer: document,
         eventGraph: graph,
@@ -3575,7 +3606,10 @@ export class EgWalkerReplica {
       graph,
       base,
       graph.getRankedReplayEventsInRange(engineStart, graph.getEventCount()),
-      { collectTransformedOperations: false },
+      {
+        ...this.engineGenerateOptions(),
+        collectTransformedOperations: false,
+      },
     );
     return {
       engine: result.engine,
@@ -4153,6 +4187,17 @@ const withLiveSequenceRecordCount = (
   stats: EngineStats,
   sequenceRecordCount: number,
 ): EngineStats => ({ ...stats, sequenceRecordCount });
+
+const resolveReplicaOrdinaryDeleteSegmentation = (
+  options: ReplicaConstructorOptions,
+): OrdinaryDeleteSegmentationMode => {
+  if (options.ordinaryDeleteSegmentation !== undefined) {
+    return options.ordinaryDeleteSegmentation;
+  }
+  return options.experimentalSegmentedOrdinaryDeletes === true
+    ? OrdinaryDeleteSegmentation.Treap
+    : OrdinaryDeleteSegmentation.Off;
+};
 
 /** Scheduling hooks a host may provide; all optional. */
 interface HostScheduling {

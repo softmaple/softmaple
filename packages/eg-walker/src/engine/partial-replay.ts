@@ -1,4 +1,8 @@
-import { EgWalkerEngine, type GeneratedDocument } from "./eg-walker-engine";
+import {
+  EgWalkerEngine,
+  type GeneratedDocument,
+  type GenerateOptions,
+} from "./eg-walker-engine";
 import type { EventGraph } from "../graph/event-graph";
 import type { EventId, GraphEvent, Version } from "../types";
 import { PersistentUtf16Rope } from "../text/persistent-utf16-rope";
@@ -32,6 +36,8 @@ export interface PartialReplayResult extends GeneratedDocument {
 
 export interface PartialReplayOptions {
   readonly collectTransformedOperations?: boolean;
+  readonly ordinaryDeleteSegmentation?: GenerateOptions["ordinaryDeleteSegmentation"];
+  readonly experimentalSegmentedOrdinaryDeletes?: boolean;
 }
 
 /**
@@ -80,6 +86,9 @@ export class PartialReplayManager {
       eventOrder: events,
       collectTransformedOperations:
         options.collectTransformedOperations ?? true,
+      ordinaryDeleteSegmentation: options.ordinaryDeleteSegmentation,
+      experimentalSegmentedOrdinaryDeletes:
+        options.experimentalSegmentedOrdinaryDeletes,
     });
     const textBuffer = generated.textBuffer;
 

@@ -5,6 +5,7 @@ import { EgWalkerReplica } from "../core/replica";
 import {
   emptyReplayWorkLedger,
   replayWorkRatios,
+  splitExecutedReplaySuffix,
   splitReplaySuffix,
 } from "../core/internals/replay-work-ledger";
 import { EgWalkerEngine } from "../engine/eg-walker-engine";
@@ -100,6 +101,21 @@ describe("replay work ledger", () => {
       suffixLength: 0,
       historicalInSuffix: 0,
       newInSuffix: 0,
+    });
+  });
+
+  it("estimates executed suffix from retained base ahead of checkpoint", () => {
+    // Checkpoint at 40, retained base advanced to 90, receive 10 into a
+    // 100-event graph: credited historical is large; executed historical is 0.
+    expect(splitReplaySuffix(100, 40, 10)).toEqual({
+      suffixLength: 60,
+      historicalInSuffix: 50,
+      newInSuffix: 10,
+    });
+    expect(splitExecutedReplaySuffix(100, 90, 10)).toEqual({
+      suffixLength: 10,
+      historicalInSuffix: 0,
+      newInSuffix: 10,
     });
   });
 

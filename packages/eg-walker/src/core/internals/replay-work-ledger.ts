@@ -16,9 +16,13 @@
  * - `newEventsProcessedThroughReplay`: portion of the receive that was applied
  *   through the reconstruction path rather than warm/incremental apply.
  * - `executedReplayEventApplications` / `executedHistoricalEventReapplications`
- *   / `executedNewEventsProcessedThroughReplay`: same split keyed by the
- *   actual retained replay base (`replay.base`), which may advance past the
- *   selected checkpoint. Existing checkpoint-keyed counters are unchanged.
+ *   / `executedNewEventsProcessedThroughReplay`: **suffix estimates** keyed by
+ *   the retained replay base (`replay.base`), which may advance past the
+ *   selected checkpoint. They use the same arithmetic as the checkpoint-keyed
+ *   credits — they are not event-level instrumentation of linear sections,
+ *   bulk runs, engine replay, or genuinely skipped events. Prefer episode
+ *   diagnostics (`diagnoseReplayEpisodes`) when dissecting those paths.
+ *   Existing checkpoint-keyed counters are unchanged.
  *
  * Derived ratios (undefined when the denominator is zero):
  *

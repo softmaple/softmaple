@@ -1706,8 +1706,9 @@ export class EgWalkerReplica {
     /** Newly received events applied through a reconstruction path. */
     readonly newEventsProcessedThroughReplay: number;
     /**
-     * Same as {@link replayEventApplications}, keyed by the retained replay
-     * base rather than the selected checkpoint.
+     * Suffix-estimate counterpart to {@link replayEventApplications}, keyed by
+     * the retained replay base rather than the selected checkpoint. Not an
+     * event-level count of engine vs linear/bulk execution.
      */
     readonly executedReplayEventApplications: number;
     /** Historical portion of {@link executedReplayEventApplications}. */

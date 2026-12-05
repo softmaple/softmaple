@@ -556,6 +556,12 @@ export class EventGraph {
       this.agents.intern(batch.ids.agents.nameOf(agent)),
     );
     const parentRanks: number[] = [];
+    // Defer frontier mutation until every event is linked. A linear agent run
+    // would otherwise add and immediately delete every intermediate tip
+    // (O(n) Map/Set traffic for an O(1) net frontier change). Concurrent tips
+    // still land in append order so frontier iteration order is unchanged.
+    const coveredInBatch = new Uint8Array(batch.count);
+    const externalParentsToRemove = new Set<number>();
     let explicit = 0;
     for (let offset = 0; offset < batch.count; offset++) {
       const id = batch.idAt(offset)!;
@@ -592,9 +598,21 @@ export class EventGraph {
       const rank = start + offset;
       for (const parent of parentRanks) {
         this.appendTailChildRank(parent, rank);
-        this.deleteFrontierRank(parent);
+        if (parent >= start) {
+          coveredInBatch[parent - start] = 1;
+        } else {
+          externalParentsToRemove.add(parent);
+        }
       }
-      this.addFrontierRank(rank, id);
+    }
+    for (const parent of externalParentsToRemove) {
+      this.deleteFrontierRank(parent);
+    }
+    for (let offset = 0; offset < batch.count; offset++) {
+      if (coveredInBatch[offset] !== 0) {
+        continue;
+      }
+      this.addFrontierRank(start + offset, batch.idAt(offset)!);
     }
     this.forgetAppended();
     this.invalidateDerivedCaches();
@@ -2080,6 +2098,108 @@ export class EventGraph {
     }
     this.assertTailRank(localVersion);
     return this.tail.operationLengthAt(localVersion - packedCount);
+  }
+
+  /**
+   * @internal Describe the run of one author's one-character inserts with
+   * consecutive sequences that starts at `localVersion`, walked by
+   * `direction` towards `limit` (exclusive). Fills `run` and returns `true`,
+   * or returns `false` when that event is not a canonical one-character
+   * insert. Uses ID-run RLE when the walk stays inside one canonical ID run.
+   */
+  keystrokeRunAtLocalVersion(
+    localVersion: number,
+    limit: number,
+    direction: 1 | -1,
+    run: PackedKeystrokeRun,
+  ): boolean {
+    if (
+      !this.isInsertAtLocalVersion(localVersion) ||
+      this.operationLengthAtLocalVersion(localVersion) !== 1
+    ) {
+      return false;
+    }
+    const idRun = this.canonicalIdRunAtLocalVersion(localVersion);
+    if (idRun === undefined) {
+      return this.keystrokeRunByIdLocalVersion(
+        localVersion,
+        limit,
+        direction,
+        run,
+      );
+    }
+    const runLimit =
+      direction === 1
+        ? Math.min(limit, idRun.startEventOffset + idRun.length)
+        : Math.max(limit, idRun.startEventOffset - 1);
+    let scan = localVersion + direction;
+    while (
+      scan !== runLimit &&
+      this.isInsertAtLocalVersion(scan) &&
+      this.operationLengthAtLocalVersion(scan) === 1
+    ) {
+      scan += direction;
+    }
+    run.agent = idRun.agent;
+    run.sequence =
+      idRun.startSequence + (localVersion - idRun.startEventOffset);
+    run.limit = scan;
+    return true;
+  }
+
+  /** Canonical ID run holding `localVersion`, or `undefined` for a custom ID. */
+  private canonicalIdRunAtLocalVersion(
+    localVersion: number,
+  ): PackedCanonicalIdRun | undefined {
+    const packedCount = this.packedBase?.count ?? 0;
+    if (localVersion >= 0 && localVersion < packedCount) {
+      return this.packedBase!.canonicalIdRunAt(localVersion);
+    }
+    this.assertTailRank(localVersion);
+    const tailIndex = localVersion - packedCount;
+    const run = this.tail.ids.canonicalRunAt(tailIndex);
+    if (run === undefined) {
+      return undefined;
+    }
+    if (packedCount === 0) {
+      return run;
+    }
+    return {
+      replicaId: run.replicaId,
+      agent: run.agent,
+      startSequence: run.startSequence,
+      startEventOffset: packedCount + run.startEventOffset,
+      length: run.length,
+    };
+  }
+
+  private keystrokeRunByIdLocalVersion(
+    localVersion: number,
+    limit: number,
+    direction: 1 | -1,
+    run: PackedKeystrokeRun,
+  ): boolean {
+    const agent = this.agentAt(localVersion);
+    if (agent < 0) {
+      return false;
+    }
+    const firstSequence = this.sequenceAt(localVersion);
+    let sequence = firstSequence;
+    let scan = localVersion + direction;
+    while (
+      scan !== limit &&
+      this.isInsertAtLocalVersion(scan) &&
+      this.operationLengthAtLocalVersion(scan) === 1 &&
+      this.agentAt(scan) === agent &&
+      this.sequenceAt(scan) === sequence + direction
+    ) {
+      sequence += direction;
+      scan += direction;
+    }
+    run.agent = agent;
+    run.sequence = firstSequence;
+    run.limit = scan;
+    return true;
   }
 
   /** @internal Visit the parents of the event at a local version. */

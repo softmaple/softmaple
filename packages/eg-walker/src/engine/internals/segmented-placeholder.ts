@@ -45,6 +45,14 @@ interface SliceNode<Owner extends object> {
 }
 
 /**
+ * Logical prepare/effect backend for a physical visibility slice. Satisfied by
+ * checkpoint treaps and by the Phase 6 compact ordinary RLE representation.
+ */
+export type VisibilityStateBackend<Owner extends object> =
+  | SegmentedPlaceholderState<Owner>
+  | import("./compact-ordinary-visibility").CompactOrdinaryVisibilityState<Owner>;
+
+/**
  * A physical ranked-sequence record backed by a range in a segmented
  * placeholder. The owner is attached after the engine has constructed the
  * corresponding CRDT item, avoiding a constructor cycle between the two.
@@ -56,7 +64,7 @@ export class PlaceholderPhysicalSlice<Owner extends object> {
   private cachedEffectLength = 0;
 
   constructor(
-    readonly state: SegmentedPlaceholderState<Owner>,
+    readonly state: VisibilityStateBackend<Owner>,
     readonly start: number,
     end: number,
   ) {
@@ -152,15 +160,98 @@ export class SegmentedPlaceholderState<Owner extends object> {
   private mutationEffectLengthBefore = 0;
   private structuralOperationCount = 0;
 
+  private contentLength: number;
+
   constructor(
-    readonly length: number,
+    length: number,
     initialSegmentId: EventId,
     private readonly allocateSegmentId: () => EventId,
   ) {
     assertPositiveSafeInteger(length, "placeholder length");
     this.assertFreshSegmentId(initialSegmentId);
+    this.contentLength = length;
     this.root = createSegmentNode(initialSegmentId, length, 0, true);
     this.boundaryNodes.set(0, this.root);
+  }
+
+  get length(): number {
+    return this.contentLength;
+  }
+
+  /**
+   * Grow the logical content span when a typed-run extension appends units.
+   * New units start prepare-visible and effect-visible.
+   */
+  extendContentLength(additionalLength: number): void {
+    assertPositiveSafeInteger(additionalLength, "placeholder extension length");
+    const oldLength = this.contentLength;
+    const rightmost = this.rightmostSegmentNode();
+    if (rightmost.cover === 0 && rightmost.effectVisible) {
+      rightmost.spanLength += additionalLength;
+      let current: SegmentNode | null = rightmost;
+      while (current !== null) {
+        this.structuralOperationCount++;
+        this.updateNode(current);
+        current = current.parent;
+      }
+    } else {
+      const appended = createSegmentNode(
+        this.allocateFreshSegmentId(),
+        additionalLength,
+        0,
+        true,
+      );
+      rightmost.right = appended;
+      appended.parent = rightmost;
+      this.boundaryNodes.set(oldLength, appended);
+      let current: SegmentNode | null = rightmost;
+      while (current !== null) {
+        this.structuralOperationCount++;
+        this.updateNode(current);
+        current = current.parent;
+      }
+      // Bubble the new node up by priority so the treap heap invariant holds.
+      this.bubbleSegmentByPriority(appended);
+    }
+    this.contentLength = oldLength + additionalLength;
+    // Select the slice that owns the last unit before the old boundary. The
+    // open range [oldLength, newLength) does not overlap a slice that ends
+    // exactly at oldLength (`end > start` in slicesOverlapping).
+    for (const slice of this.slicesOverlapping(
+      Math.max(0, oldLength - 1),
+      oldLength,
+    )) {
+      if (slice.end === oldLength) {
+        slice.setEnd(this.contentLength);
+        this.refreshSlice(slice);
+      }
+    }
+  }
+
+  private rightmostSegmentNode(): SegmentNode {
+    let node = this.root;
+    while (true) {
+      this.structuralOperationCount++;
+      this.push(node);
+      if (node.right === null) {
+        return node;
+      }
+      node = node.right;
+    }
+  }
+
+  private bubbleSegmentByPriority(node: SegmentNode): void {
+    while (node.parent !== null && comparePriority(node, node.parent) < 0) {
+      this.structuralOperationCount++;
+      if (node.parent.left === node) {
+        this.rotateSegmentRight(node.parent);
+      } else {
+        this.rotateSegmentLeft(node.parent);
+      }
+    }
+    if (node.parent === null) {
+      this.root = node;
+    }
   }
 
   get prepareLength(): number {

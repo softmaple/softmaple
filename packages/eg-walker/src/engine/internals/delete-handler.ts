@@ -1,9 +1,14 @@
 import type { ExternalOperation } from "../../types";
 import type { IndexedSequence } from "../indexed-sequence";
 import { DeleteTargetIndex } from "./delete-target-index";
-import type { AugmentedCRDTItem } from "./engine-types";
+import {
+  PLACEHOLDER_AGENT,
+  visibilitySliceOf,
+  type AugmentedCRDTItem,
+} from "./engine-types";
 import { PendingInsertBuffer } from "./pending-insert-buffer";
 import { RecordSplitter } from "./record-splitter";
+import type { PlaceholderPhysicalSlice } from "./segmented-placeholder";
 import { coalesceDeleteRuns } from "./text-utils";
 
 const NO_TRANSFORMED_OPERATIONS: ReadonlyArray<ExternalOperation> =
@@ -17,6 +22,14 @@ export interface DeleteHandlerDeps {
   readonly flushPendingInsert: () => void;
   readonly itemToEffectIndex: (target: AugmentedCRDTItem) => number;
   readonly deleteText: (index: number, length: number) => void;
+  /**
+   * Lazily attach segmented prepare/effect state to an ordinary multi-unit
+   * record so a partial delete can avoid {@link RecordSplitter.splitRecordForDelete}.
+   * Returns null when the experimental path is disabled.
+   */
+  readonly ensureOrdinarySegmented: (
+    item: AugmentedCRDTItem,
+  ) => PlaceholderPhysicalSlice<AugmentedCRDTItem> | null;
 }
 
 /**
@@ -43,6 +56,7 @@ export const applyDelete = (
     flushPendingInsert,
     itemToEffectIndex,
     deleteText,
+    ensureOrdinarySegmented,
   } = deps;
   if (packedOrderIndex !== undefined) {
     // Packed-order validation must precede every sequence, text, and target
@@ -84,14 +98,64 @@ export const applyDelete = (
         );
       }
 
-      const placeholder = candidate.placeholder;
-      if (placeholder !== undefined) {
-        const state = placeholder.state;
+      let visibility = visibilitySliceOf(candidate);
+      if (visibility === undefined && candidate.content.length > 1) {
+        // Partial delete of a multi-unit ordinary/typed/insert run: attach
+        // segmented prepare/effect state instead of DeleteIsolate carving.
+        // A delete that covers the whole record from offset 0 keeps the
+        // uniform scalar path below. Checkpoint placeholders without a
+        // visibility slice, and ordinary records whose scalars are already
+        // non-uniform, fall back to physical isolation.
+        const coversWholeRecord =
+          landing.offsetInRecord === 0 && remaining >= candidate.content.length;
+        if (!coversWholeRecord) {
+          if (
+            candidate.agent !== PLACEHOLDER_AGENT &&
+            !candidate.everDeleted &&
+            candidate.prepareState === 1
+          ) {
+            const ensured = ensureOrdinarySegmented(candidate);
+            if (ensured !== null) {
+              visibility = ensured;
+            }
+          }
+          if (visibility === undefined) {
+            const availableInRecord =
+              candidate.content.length - landing.offsetInRecord;
+            const toDelete = Math.min(remaining, availableInRecord);
+            const middle = recordSplitter.splitRecordForDelete(
+              candidate,
+              landing.offsetInRecord,
+              toDelete,
+            );
+            deleteTargets.appendItem(targetGroup, middle.id);
+            if (!middle.everDeleted) {
+              if (!deferTextMaterialization) {
+                const effectIndex = itemToEffectIndex(middle);
+                if (collectTransformedOperations) {
+                  for (let k = 0; k < toDelete; k++) {
+                    outputDeleteIndexes?.push(effectIndex);
+                  }
+                }
+                deleteText(effectIndex, toDelete);
+              }
+            }
+            middle.everDeleted = true;
+            middle.prepareState += 1;
+            sequence.updateItem(middle);
+            remaining -= toDelete;
+            continue;
+          }
+        }
+      }
+
+      if (visibility !== undefined) {
+        const state = visibility.state;
         if (deferTextMaterialization) {
           if (remaining === 1) {
-            const absoluteOffset = placeholder.start + landing.offsetInRecord;
+            const absoluteOffset = visibility.start + landing.offsetInRecord;
             state.deletePrepareVisibleUnitInSlice(
-              placeholder,
+              visibility,
               landing.offsetInRecord,
             );
             deleteTargets.appendPlaceholderRange(
@@ -105,7 +169,7 @@ export const applyDelete = (
             continue;
           }
           const result = state.deletePrepareVisibleInSlice(
-            placeholder,
+            visibility,
             landing.offsetInRecord,
             remaining,
           );
@@ -121,7 +185,7 @@ export const applyDelete = (
           }
           if (deletedLength === 0) {
             throw new Error(
-              `Engine bug: segmented placeholder ${candidate.id} had positive prepare weight but no visible range`,
+              `Engine bug: segmented record ${candidate.id} had positive prepare weight but no visible range`,
             );
           }
           sequence.updateItem(candidate);
@@ -129,10 +193,10 @@ export const applyDelete = (
           continue;
         }
 
-        const absoluteStart = placeholder.start + landing.offsetInRecord;
+        const absoluteStart = visibility.start + landing.offsetInRecord;
         const ranges = state.collectPrepareVisibleRanges(
           absoluteStart,
-          placeholder.end,
+          visibility.end,
           remaining,
         );
         let deletedLength = 0;
@@ -152,7 +216,7 @@ export const applyDelete = (
             );
             // Delete disjoint effect-visible spans from right to left. Removing
             // an earlier span first would shift the effect indexes of every
-            // later span while the placeholder state still describes the
+            // later span while the segmented state still describes the
             // pre-delete document.
             for (let index = effectRanges.length - 1; index >= 0; index--) {
               const effectRange = effectRanges[index];
@@ -161,7 +225,7 @@ export const applyDelete = (
               }
               const effectIndex =
                 itemToEffectIndex(candidate) +
-                state.effectLengthInRange(placeholder.start, effectRange.start);
+                state.effectLengthInRange(visibility.start, effectRange.start);
               const effectLength = effectRange.end - effectRange.start;
               if (collectTransformedOperations) {
                 for (let index = 0; index < effectLength; index++) {
@@ -182,7 +246,7 @@ export const applyDelete = (
         }
         if (deletedLength === 0) {
           throw new Error(
-            `Engine bug: segmented placeholder ${candidate.id} had positive prepare weight but no visible range`,
+            `Engine bug: segmented record ${candidate.id} had positive prepare weight but no visible range`,
           );
         }
         sequence.updateItems(affected);
@@ -190,29 +254,17 @@ export const applyDelete = (
         continue;
       }
 
-      // Multi-character records (placeholders, typed-run leaves and insert
-      // runs, coalesced by Section 3.4) are split on demand so the deleted
-      // slice is its own record. Single-character records skip the split
-      // entirely and are marked in place.
+      // Whole-record deletes (or single-unit records) mark scalar
+      // prepare/effect state in place. Partial multi-unit deletes take the
+      // segmented path above.
       if (candidate.content.length > 1) {
         const availableInRecord =
           candidate.content.length - landing.offsetInRecord;
         const toDelete = Math.min(remaining, availableInRecord);
-        const middle = recordSplitter.splitRecordForDelete(
-          candidate,
-          landing.offsetInRecord,
-          toDelete,
-        );
-
-        deleteTargets.appendItem(targetGroup, middle.id);
-        // A concurrent delete that lands on an already-effect-deleted slice
-        // (e.g. after retreating an overlapping sibling) must NOT remove
-        // characters from the text again. Without this, two concurrent
-        // deletes of the same region replay to a shorter string than full
-        // replay produces.
-        if (!middle.everDeleted) {
+        deleteTargets.appendItem(targetGroup, candidate.id);
+        if (!candidate.everDeleted) {
           if (!deferTextMaterialization) {
-            const effectIndex = itemToEffectIndex(middle);
+            const effectIndex = itemToEffectIndex(candidate);
             if (collectTransformedOperations) {
               for (let k = 0; k < toDelete; k++) {
                 outputDeleteIndexes?.push(effectIndex);
@@ -222,9 +274,9 @@ export const applyDelete = (
           }
         }
 
-        middle.everDeleted = true;
-        middle.prepareState += 1;
-        sequence.updateItem(middle);
+        candidate.everDeleted = true;
+        candidate.prepareState += 1;
+        sequence.updateItem(candidate);
         remaining -= toDelete;
         continue;
       }

@@ -34,20 +34,22 @@ export const unindexed = <T extends object>(
 
 type CRDTItemIndexFields =
   | "placeholder"
+  | "segmented"
   | "external"
   | "sequenceLeaf"
   | "runNode";
 
 /**
- * A new engine item from its record fields; `placeholder` and `external`
- * default to `undefined` and no index holds the item yet.
+ * A new engine item from its record fields; `placeholder`, `segmented`, and
+ * `external` default to `undefined` and no index holds the item yet.
  */
 export const crdtItem = (
   fields: Omit<AugmentedCRDTItem, CRDTItemIndexFields> &
-    Partial<Pick<AugmentedCRDTItem, "placeholder" | "external">>,
+    Partial<Pick<AugmentedCRDTItem, "placeholder" | "segmented" | "external">>,
 ): AugmentedCRDTItem => ({
   ...fields,
   placeholder: fields.placeholder,
+  segmented: fields.segmented,
   external: fields.external,
   sequenceLeaf: null,
   runNode: null,
@@ -56,10 +58,12 @@ export const crdtItem = (
 /**
  * Deep-clone a `GraphEvent` so tests that re-deliver events across
  * replicas can't accidentally share mutable substructure (notably the
- * `parentVersion` Set and the `operation` object). The replica's
- * remote-apply path stores events by reference, so a caller that
- * later mutates the `parentVersion` Set on the original event would
- * silently corrupt every replica that accepted it.
+ * `parentVersion` Set and the `operation` object).
+ *
+ * Production ingest copies accepted events into packed graph columns, so
+ * mutating a caller-owned event after a successful apply does not corrupt
+ * stored history. Tests still clone when the same fixture is applied to
+ * several replicas or mutated between deliveries.
  */
 export const cloneEvent = (event: GraphEvent): GraphEvent => ({
   id: event.id,

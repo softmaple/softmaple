@@ -5,6 +5,7 @@ import type { RunItemNode } from "./event-item-index";
 import type { IndexedSequenceItem, LeafNode } from "./indexed-sequence-node";
 import type { RecordContent } from "./record-content";
 import type { PlaceholderPhysicalSlice } from "./segmented-placeholder";
+import type { SequenceOpStats } from "./sequence-op-stats";
 
 export const PLACEHOLDER_EVENT_ID = "__placeholder__";
 export const PLACEHOLDER_ID_PREFIX = "__placeholder__:";
@@ -83,6 +84,14 @@ export interface AugmentedCRDTItem
   /** Deferred checkpoint state; `undefined` for ordinary records. */
   placeholder: PlaceholderPhysicalSlice<AugmentedCRDTItem> | undefined;
   /**
+   * Lazily attached prepare/effect segmentation for ordinary typed-run and
+   * insert-run records. When present, partial deletes update this cover tree
+   * instead of physically isolating middle slices (`DeleteIsolate`). True
+   * checkpoint placeholders keep using {@link placeholder}; the two fields are
+   * mutually exclusive.
+   */
+  segmented: PlaceholderPhysicalSlice<AugmentedCRDTItem> | undefined;
+  /**
    * Verbatim string IDs of an item restored from a record whose IDs do not
    * follow the `${eventId}:${offset}` scheme, so it round-trips unchanged.
    */
@@ -98,9 +107,48 @@ export interface ExternalItemIds {
   readonly eventId: EventId;
 }
 
+/** Checkpoint placeholder slice or ordinary segmented-delete slice, if any. */
+export const visibilitySliceOf = (
+  item: AugmentedCRDTItem,
+): PlaceholderPhysicalSlice<AugmentedCRDTItem> | undefined =>
+  item.placeholder ?? item.segmented;
+
+/**
+ * Why {@link RecordSplitter} carved one record into two.
+ *
+ * - `concurrentInsert`: an insert landed inside an existing multi-unit record.
+ * - `deleteIsolate`: a delete needed a middle slice of a multi-unit record.
+ * - `prepareIsolate`: retreat/advance needed a prepare-state boundary inside a
+ *   typed run (or similar) that the current single-`prepareState` representation
+ *   can only express by splitting.
+ */
+export const RecordSplitReason = {
+  ConcurrentInsert: "concurrentInsert",
+  DeleteIsolate: "deleteIsolate",
+  PrepareIsolate: "prepareIsolate",
+} as const;
+export type RecordSplitReason =
+  (typeof RecordSplitReason)[keyof typeof RecordSplitReason];
+
+export type RecordSplitByReason = {
+  readonly [Reason in RecordSplitReason]: number;
+};
+
+export const emptyRecordSplitByReason = (): RecordSplitByReason => ({
+  concurrentInsert: 0,
+  deleteIsolate: 0,
+  prepareIsolate: 0,
+});
+
 export interface EngineStats {
   readonly retreatCount: number;
   readonly advanceCount: number;
+  /**
+   * Number of prepare-view transitions (retreat/advance passes), not the
+   * number of events toggled inside those passes. {@link retreatCount} and
+   * {@link advanceCount} count toggled events.
+   */
+  readonly prepareTransitionCount: number;
   readonly eventsProcessed: number;
   /**
    * Section 3.4 internal-document fast path: number of events whose
@@ -153,10 +201,23 @@ export interface EngineStats {
   readonly fugueRebuilds: number;
   readonly sequenceTreeOperations: number;
   /**
+   * Fine-grained breakdown of document-sequence structural work. Categories
+   * are documented on {@link SequenceOpStats}. Diagnostic-only counters
+   * (`leafLocate`, `cursorHit`, `cursorMiss`) are included here but are not
+   * part of {@link sequenceTreeOperations}.
+   */
+  readonly sequenceOpStats: SequenceOpStats;
+  /**
    * Records split in two: where a concurrent insert or delete lands inside a
    * run-length record, or where a retreat or advance isolates part of one.
    */
   readonly recordSplitCount: number;
+  /**
+   * {@link recordSplitCount} broken down by why the splitter carved a record.
+   * Prepare-isolate splits are the main candidate for segmented prepare state;
+   * concurrent-insert and delete-isolate splits are usually structural.
+   */
+  readonly recordSplitByReason: RecordSplitByReason;
   /**
    * Prepare-state changes made by retreat and advance: one per record, or
    * per range of a segmented placeholder, however many events it covers.
@@ -210,7 +271,55 @@ export interface GenerateOptions {
    * {@link DEFAULT_INTEGRATION_SCAN_BUDGET}.
    */
   readonly integrationScanBudget?: IntegrationScanBudget;
+  /**
+   * Experimental ordinary-record delete segmentation backend.
+   *
+   * - `"off"` (default): Phase 4 physical {@link RecordSplitReason.DeleteIsolate}.
+   * - `"treap"`: Phase 5 A′ reuse of {@link SegmentedPlaceholderState}.
+   * - `"compact"`: Phase 6 flat RLE / SoA segment storage.
+   *
+   * Prefer this over {@link experimentalSegmentedOrdinaryDeletes}.
+   */
+  readonly ordinaryDeleteSegmentation?: OrdinaryDeleteSegmentation;
+  /**
+   * Experimental: attach placeholder-style prepare/effect segmentation to
+   * ordinary typed-run and insert-run records on partial deletes so those
+   * deletes avoid {@link RecordSplitReason.DeleteIsolate}.
+   *
+   * Defaults to `false`. Alias for `ordinaryDeleteSegmentation: "treap"` when
+   * that field is omitted. Phase 5 A/B on paper A2 eliminated delete-isolate
+   * splits and cut peak records ~83%, but end-to-end apply latency regressed
+   * (~+24% median) because treap segment updates outweighed avoided B-tree
+   * splits. Kept opt-in for further representation work; do not enable in
+   * production paths without new wall-clock evidence.
+   */
+  readonly experimentalSegmentedOrdinaryDeletes?: boolean;
+  /**
+   * Experimental: allow typed-run extension onto ordinary records that already
+   * carry segmented delete/effect state. Defaults to `false`. Requires a
+   * non-`off` {@link ordinaryDeleteSegmentation} backend to matter.
+   */
+  readonly experimentalSegmentedTypedRunExtension?: boolean;
+  /**
+   * Diagnostic: enable fine-grained {@link EngineStats.sequenceOpStats}
+   * collection on the document sequence. Defaults to `false` so primary
+   * timing runs keep Phase-6-comparable overhead; attribution benches set
+   * this when they need the categorized breakdown.
+   */
+  readonly diagnoseSequenceOps?: boolean;
 }
+
+/**
+ * Backend used when ordinary multi-unit records absorb partial deletes without
+ * {@link RecordSplitReason.DeleteIsolate}.
+ */
+export const OrdinaryDeleteSegmentation = {
+  Off: "off",
+  Treap: "treap",
+  Compact: "compact",
+} as const;
+export type OrdinaryDeleteSegmentation =
+  (typeof OrdinaryDeleteSegmentation)[keyof typeof OrdinaryDeleteSegmentation];
 
 /**
  * Probes the adaptive conflict scan may spend since the engine's last reset

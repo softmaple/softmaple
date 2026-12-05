@@ -45,4 +45,27 @@ export class EngineEventSet {
     this.members ??= new Set(this.order);
     return this.members.has(localVersion);
   }
+
+  /**
+   * Whether every local version in `[start, end)` belongs to this engine.
+   * Contiguous retained engines answer in O(1); sparse engines fall back to
+   * per-version membership.
+   */
+  coversRange(start: number, end: number): boolean {
+    if (end <= start) {
+      return true;
+    }
+    if (this.order.length === 0) {
+      return false;
+    }
+    if (this.order.length === this.max - this.min + 1) {
+      return start >= this.min && end - 1 <= this.max;
+    }
+    for (let localVersion = start; localVersion < end; localVersion++) {
+      if (!this.has(localVersion)) {
+        return false;
+      }
+    }
+    return true;
+  }
 }

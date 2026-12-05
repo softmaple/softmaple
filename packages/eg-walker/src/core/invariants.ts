@@ -8,9 +8,14 @@ import { OPERATION_TYPE } from "../constants/operation-types";
 import type { DocumentState, GraphEvent, ExternalOperation } from "../types";
 
 /**
- * Validate and detach a caller-owned event before it can enter replica state.
+ * Validate the runtime shape of a caller-owned remote event.
+ *
+ * This rejects malformed `unknown` payloads before replica logic touches
+ * parent/version lookups. It intentionally does not clone.
  */
-export const cloneRemoteEvent = (event: GraphEvent): GraphEvent => {
+export function assertRemoteEventStructure(
+  event: unknown,
+): asserts event is GraphEvent {
   const candidate = event as unknown as Record<string, unknown>;
   if (typeof candidate.id !== "string" || candidate.id.length === 0) {
     throw new Error("remote event id must be a non-empty string");
@@ -42,7 +47,6 @@ export const cloneRemoteEvent = (event: GraphEvent): GraphEvent => {
     throw new Error(`remote event ${candidate.id} has an invalid operation`);
   }
   const operation = candidate.operation as Record<string, unknown>;
-  let clonedOperation: ExternalOperation;
   if (operation.type === OPERATION_TYPE.INSERT) {
     if (
       typeof operation.index !== "number" ||
@@ -50,11 +54,6 @@ export const cloneRemoteEvent = (event: GraphEvent): GraphEvent => {
     ) {
       throw new Error(`remote event ${candidate.id} has an invalid insert`);
     }
-    clonedOperation = {
-      type: OPERATION_TYPE.INSERT,
-      index: operation.index,
-      text: operation.text,
-    };
   } else if (operation.type === OPERATION_TYPE.DELETE) {
     if (
       typeof operation.index !== "number" ||
@@ -62,16 +61,41 @@ export const cloneRemoteEvent = (event: GraphEvent): GraphEvent => {
     ) {
       throw new Error(`remote event ${candidate.id} has an invalid delete`);
     }
-    clonedOperation = {
-      type: OPERATION_TYPE.DELETE,
-      index: operation.index,
-      length: operation.length,
-    };
   } else {
     throw new Error(
       `remote event ${candidate.id} has an unknown operation type`,
     );
   }
+}
+
+/**
+ * Validate and detach a caller-owned event before it can enter replica state.
+ */
+export const cloneRemoteEvent = (event: GraphEvent): GraphEvent => {
+  assertRemoteEventStructure(event);
+  const candidate = event as {
+    id: string;
+    parentVersion: Set<string>;
+    timestamp: number;
+    operation: ExternalOperation;
+  };
+  const operation = candidate.operation;
+  const parents = new Set<string>();
+  for (const parent of candidate.parentVersion) {
+    parents.add(parent);
+  }
+  const clonedOperation: ExternalOperation =
+    operation.type === OPERATION_TYPE.INSERT
+      ? {
+          type: OPERATION_TYPE.INSERT,
+          index: operation.index,
+          text: operation.text,
+        }
+      : {
+          type: OPERATION_TYPE.DELETE,
+          index: operation.index,
+          length: operation.length,
+        };
 
   const cloned: GraphEvent = {
     id: candidate.id,

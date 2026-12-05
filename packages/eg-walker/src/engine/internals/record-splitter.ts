@@ -2,10 +2,12 @@ import type { IndexedSequence } from "../indexed-sequence";
 import { DeleteTargetIndex } from "./delete-target-index";
 import {
   PLACEHOLDER_AGENT,
+  RecordSplitReason,
   placeholderSerialOf,
   type AugmentedCRDTItem,
   type ItemKey,
   type ItemTable,
+  type RecordSplitReason as RecordSplitReasonId,
 } from "./engine-types";
 import {
   EventItemIndex,
@@ -14,7 +16,34 @@ import {
 } from "./event-item-index";
 import { OriginLeftIndex } from "./origin-left-index";
 import type { RecordContent } from "./record-content";
+import type { PlaceholderPhysicalSlice } from "./segmented-placeholder";
 import { shiftExternalItemIds } from "./sequence-records";
+
+/**
+ * When an ordinary record carries segmented prepare/effect state, a structural
+ * physical split must carve the owning slice the same way checkpoint
+ * placeholders do. Logical cover stays in the shared treap.
+ */
+const splitOrdinarySegmentedSlice = (
+  left: AugmentedCRDTItem,
+  offsetInRecord: number,
+): PlaceholderPhysicalSlice<AugmentedCRDTItem> | undefined => {
+  const leftSegmented = left.segmented;
+  if (leftSegmented === undefined) {
+    return undefined;
+  }
+  return leftSegmented.state.splitPhysicalSlice(leftSegmented, offsetInRecord);
+};
+
+const attachOrdinarySegmentedSlice = (
+  right: AugmentedCRDTItem,
+  slice: PlaceholderPhysicalSlice<AugmentedCRDTItem> | undefined,
+): AugmentedCRDTItem => {
+  if (slice !== undefined) {
+    slice.attachOwner(right);
+  }
+  return right;
+};
 
 interface RecordSplitterDeps {
   readonly sequence: IndexedSequence<AugmentedCRDTItem>;
@@ -27,6 +56,7 @@ interface RecordSplitterDeps {
   readonly onRecordSplit?: (
     left: AugmentedCRDTItem,
     right: AugmentedCRDTItem,
+    reason: RecordSplitReasonId,
   ) => void;
 }
 
@@ -68,13 +98,14 @@ export class RecordSplitter {
       return position + (offsetInRecord > 0 ? 1 : 0);
     }
 
-    this.splitRecord(left, offsetInRecord);
+    this.splitRecord(left, offsetInRecord, RecordSplitReason.ConcurrentInsert);
     return position + 1;
   }
 
   private splitRecord(
     left: AugmentedCRDTItem,
     offsetInRecord: number,
+    reason: RecordSplitReasonId,
   ): AugmentedCRDTItem {
     const { sequence, items, originLeftIndex, deleteTargets } = this.deps;
     if (offsetInRecord <= 0 || offsetInRecord >= left.content.length) {
@@ -120,7 +151,7 @@ export class RecordSplitter {
     } else if (left.agent !== PLACEHOLDER_AGENT) {
       this.deps.eventItems.addSplitFragment(left.id, right.id);
     }
-    this.deps.onRecordSplit?.(left, right);
+    this.deps.onRecordSplit?.(left, right, reason);
     return right;
   }
 
@@ -139,10 +170,14 @@ export class RecordSplitter {
   ): AugmentedCRDTItem {
     let middle = candidate;
     if (offsetInRecord > 0) {
-      middle = this.splitRecord(candidate, offsetInRecord);
+      middle = this.splitRecord(
+        candidate,
+        offsetInRecord,
+        RecordSplitReason.DeleteIsolate,
+      );
     }
     if (length < middle.content.length) {
-      this.splitRecord(middle, length);
+      this.splitRecord(middle, length, RecordSplitReason.DeleteIsolate);
     }
     return middle;
   }
@@ -235,10 +270,14 @@ export class RecordSplitter {
 
     let middle = record;
     if (offsetInRecord > 0) {
-      middle = this.splitRecord(record, offsetInRecord);
+      middle = this.splitRecord(
+        record,
+        offsetInRecord,
+        RecordSplitReason.PrepareIsolate,
+      );
     }
     if (middle.content.length > 1) {
-      this.splitRecord(middle, 1);
+      this.splitRecord(middle, 1, RecordSplitReason.PrepareIsolate);
     }
     return middle;
   }
@@ -338,10 +377,18 @@ export class RecordSplitter {
 
     let middle = record;
     if (offsetInRecord > 0) {
-      middle = this.splitRecord(record, offsetInRecord);
+      middle = this.splitRecord(
+        record,
+        offsetInRecord,
+        RecordSplitReason.PrepareIsolate,
+      );
     }
     if (isolatedEventCount < middle.content.length) {
-      this.splitRecord(middle, isolatedEventCount);
+      this.splitRecord(
+        middle,
+        isolatedEventCount,
+        RecordSplitReason.PrepareIsolate,
+      );
     }
     return middle;
   }
@@ -356,52 +403,62 @@ export class RecordSplitter {
       if (typeof rightContent !== "string") {
         throw new Error("Typed-run split content must be materialized text");
       }
-      return {
-        id,
-        agent: left.agent,
-        sequence: left.sequence + offsetInRecord,
-        offset: 0,
-        content: rightContent,
-        // A typed run compresses a chain of per-event CRDT records. Splitting
-        // must restore the chain boundary instead of erasing it, otherwise the
-        // two halves can be integrated in different orders for the same DAG.
-        // At record granularity `left.id` is the stable name of that boundary;
-        // every event that lands there recomputes the same anchor after split.
-        originLeft: left.id,
-        originRight: left.originRight,
-        everDeleted: left.everDeleted,
-        prepareState: left.prepareState,
-        run: true,
-        placeholder: undefined,
-        external: undefined,
-        sequenceLeaf: null,
-        runNode: null,
-      };
+      const rightSegmented = splitOrdinarySegmentedSlice(left, offsetInRecord);
+      return attachOrdinarySegmentedSlice(
+        {
+          id,
+          agent: left.agent,
+          sequence: left.sequence + offsetInRecord,
+          offset: 0,
+          content: rightContent,
+          // A typed run compresses a chain of per-event CRDT records. Splitting
+          // must restore the chain boundary instead of erasing it, otherwise the
+          // two halves can be integrated in different orders for the same DAG.
+          // At record granularity `left.id` is the stable name of that boundary;
+          // every event that lands there recomputes the same anchor after split.
+          originLeft: left.id,
+          originRight: left.originRight,
+          everDeleted: left.everDeleted,
+          prepareState: left.prepareState,
+          run: true,
+          placeholder: undefined,
+          segmented: rightSegmented,
+          external: undefined,
+          sequenceLeaf: null,
+          runNode: null,
+        },
+        rightSegmented,
+      );
     }
 
     if (left.agent !== PLACEHOLDER_AGENT) {
       // Insert run: the right half's first code unit followed the left
       // half's last one in its event, so the left half is its chain
       // boundary, exactly as for a typed-run split.
-      return {
-        id,
-        agent: left.agent,
-        sequence: left.sequence,
-        offset: left.offset + offsetInRecord,
-        content: rightContent,
-        originLeft: left.id,
-        originRight: left.originRight,
-        everDeleted: left.everDeleted,
-        prepareState: left.prepareState,
-        run: false,
-        placeholder: undefined,
-        external:
-          left.external === undefined
-            ? undefined
-            : shiftExternalItemIds(left.external, offsetInRecord),
-        sequenceLeaf: null,
-        runNode: null,
-      };
+      const rightSegmented = splitOrdinarySegmentedSlice(left, offsetInRecord);
+      return attachOrdinarySegmentedSlice(
+        {
+          id,
+          agent: left.agent,
+          sequence: left.sequence,
+          offset: left.offset + offsetInRecord,
+          content: rightContent,
+          originLeft: left.id,
+          originRight: left.originRight,
+          everDeleted: left.everDeleted,
+          prepareState: left.prepareState,
+          run: false,
+          placeholder: undefined,
+          segmented: rightSegmented,
+          external:
+            left.external === undefined
+              ? undefined
+              : shiftExternalItemIds(left.external, offsetInRecord),
+          sequenceLeaf: null,
+          runNode: null,
+        },
+        rightSegmented,
+      );
     }
 
     const leftPlaceholder = left.placeholder;
@@ -429,6 +486,7 @@ export class RecordSplitter {
         prepareState: 1,
         run: false,
         placeholder: rightPlaceholder,
+        segmented: undefined,
         external: undefined,
         sequenceLeaf: null,
         runNode: null,
@@ -449,6 +507,7 @@ export class RecordSplitter {
       prepareState: left.prepareState,
       run: false,
       placeholder: undefined,
+      segmented: undefined,
       external: undefined,
       sequenceLeaf: null,
       runNode: null,

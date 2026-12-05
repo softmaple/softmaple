@@ -9,7 +9,10 @@
 
 export {
   EgWalkerEngine,
+  OrdinaryDeleteSegmentation,
   type GeneratedDocument,
+  type GenerateOptions,
+  type OrdinaryDeleteSegmentationMode,
 } from "./engine/eg-walker-engine";
 export {
   IndexedSequence,

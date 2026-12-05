@@ -107,7 +107,26 @@ export interface EngineRecoveryState {
   readonly eventOrder: ReadonlyArray<EventId>;
   readonly eventIndexesComplete: boolean;
   readonly stats: EngineStats;
+  /**
+   * In-memory experimental settings at capture time. Flat export already
+   * materializes segment boundaries; these flags only affect later applies
+   * on the recovered engine. Not part of the native snapshot format.
+   */
+  readonly ordinaryDeleteSegmentation?: OrdinaryDeleteSegmentationMode;
+  readonly experimentalSegmentedTypedRunExtension?: boolean;
+  readonly diagnoseSequenceOps?: boolean;
 }
+
+/** Settings packed section replay honors (always disables transform collection). */
+export type PackedReplayOptions = Pick<
+  GenerateOptions,
+  | "ordinaryDeleteSegmentation"
+  | "experimentalSegmentedOrdinaryDeletes"
+  | "experimentalSegmentedTypedRunExtension"
+  | "diagnoseSequenceOps"
+  | "integrationScanBudget"
+  | "integrationMode"
+>;
 
 // For a checkpoint-seeded replay, one or two eager persistent-rope splices
 // retain more structure than rebuilding the result from sequence records.
@@ -368,7 +387,7 @@ export class EgWalkerEngine {
     graph: EventGraph,
     initialVersion: ReadonlySet<EventId>,
     initialTextBuffer: PersistentUtf16Rope,
-    options: GenerateOptions = {},
+    options: PackedReplayOptions = {},
   ): GeneratedDocument {
     return runSteps(
       this.generatePackedSectionRangeSteps(
@@ -401,7 +420,7 @@ export class EgWalkerEngine {
     initialVersion: ReadonlySet<EventId>,
     initialTextBuffer: PersistentUtf16Rope,
     chunkEvents: number,
-    options: GenerateOptions = {},
+    options: PackedReplayOptions = {},
   ): Steps<GeneratedDocument> {
     if (!(chunkEvents >= 1)) {
       throw new RangeError(
@@ -578,6 +597,13 @@ export class EgWalkerEngine {
     graph: EventGraph,
   ): EgWalkerEngine {
     const engine = new EgWalkerEngine();
+    engine.ordinaryDeleteSegmentation =
+      state.ordinaryDeleteSegmentation ?? OrdinaryDeleteSegmentation.Off;
+    engine.experimentalSegmentedTypedRunExtension =
+      state.experimentalSegmentedTypedRunExtension === true;
+    if (state.diagnoseSequenceOps === true) {
+      engine.sequence.enableSequenceOpProfiling();
+    }
     engine.restoreSnapshotState({
       graph,
       currentVersion: state.currentVersion,
@@ -901,7 +927,12 @@ export class EgWalkerEngine {
     this.processedEventCount = stats.eventsProcessed;
     this.nonConflictingRunCount = stats.nonConflictingRunCount;
     this.fullReplayCount = stats.fullReplayCount;
-    this.peakSequenceRecordCount = stats.peakSequenceRecordCount;
+    // Compact/segmented export can expand one live record into several flat
+    // records; keep the peak at least as large as the restored record count.
+    this.peakSequenceRecordCount = Math.max(
+      stats.peakSequenceRecordCount,
+      this.sequence.length,
+    );
     this.integrationProbeCount = stats.integrationProbeCount;
     this.fugueOrder.restoreStats({
       comparisons: stats.fugueComparisons,
@@ -1007,12 +1038,17 @@ export class EgWalkerEngine {
         )) {
           const localStart = segment.start - segmented.start;
           const localEnd = segment.end - segmented.start;
+          // Live prepare weights AND insert-level prepareState with the
+          // delete cover. Export must do the same or a retreated insert can
+          // reappear after flat recovery into an empty prepare view.
+          const prepareState =
+            item.prepareState === 1 ? segment.prepareState : 0;
           const record = this.ordinarySegmentRecord(
             item,
             localStart,
             localEnd,
             segment.everDeleted,
-            segment.prepareState,
+            prepareState,
             previousId,
           );
           records.push(record);
@@ -1096,6 +1132,9 @@ export class EgWalkerEngine {
   getDeleteTargetRecords(): DeleteTargetRecord[] {
     this.flushPendingInsert();
     this.materializeSnapshotDeleteTargets();
+    // One sequence scan builds the owner index for every ordinary segment
+    // lookup below; avoid toArray() per target.
+    const ownersByState = this.segmentOwnersByState();
     const entries = this.deleteTargets.entries(
       (itemId) => this.codec.itemIdOf(this.items.require(itemId)),
       (target) =>
@@ -1105,6 +1144,7 @@ export class EgWalkerEngine {
             const owner = this.ownerOfSegmentedState(
               target.state,
               segment.start,
+              ownersByState,
             );
             if (owner === null || owner.placeholder !== undefined) {
               return segment.id;
@@ -1163,15 +1203,45 @@ export class EgWalkerEngine {
     }));
   }
 
+  private segmentOwnersByState(): Map<
+    VisibilityStateBackend<AugmentedCRDTItem>,
+    AugmentedCRDTItem[]
+  > {
+    const ownersByState = new Map<
+      VisibilityStateBackend<AugmentedCRDTItem>,
+      AugmentedCRDTItem[]
+    >();
+    this.sequence.forEach((item) => {
+      const visibility = visibilitySliceOf(item);
+      if (visibility === undefined) {
+        return;
+      }
+      const owners = ownersByState.get(visibility.state);
+      if (owners === undefined) {
+        ownersByState.set(visibility.state, [item]);
+        return;
+      }
+      owners.push(item);
+    });
+    return ownersByState;
+  }
+
   private ownerOfSegmentedState(
     state: VisibilityStateBackend<AugmentedCRDTItem>,
     absoluteOffset: number,
+    ownersByState: Map<
+      VisibilityStateBackend<AugmentedCRDTItem>,
+      AugmentedCRDTItem[]
+    >,
   ): AugmentedCRDTItem | null {
-    for (const item of this.sequence.toArray()) {
+    const owners = ownersByState.get(state);
+    if (owners === undefined) {
+      return null;
+    }
+    for (const item of owners) {
       const visibility = visibilitySliceOf(item);
       if (
         visibility !== undefined &&
-        visibility.state === state &&
         absoluteOffset >= visibility.start &&
         absoluteOffset < visibility.end
       ) {
@@ -1227,6 +1297,12 @@ export class EgWalkerEngine {
       ),
       eventIndexesComplete: this.eventIndexesComplete,
       stats: this.getStats(),
+      ordinaryDeleteSegmentation: this.ordinaryDeleteSegmentation,
+      experimentalSegmentedTypedRunExtension:
+        this.experimentalSegmentedTypedRunExtension,
+      diagnoseSequenceOps: this.sequence.isSequenceOpProfilingEnabled()
+        ? true
+        : undefined,
     };
   }
 

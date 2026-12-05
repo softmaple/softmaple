@@ -92,6 +92,9 @@ export const applyTypedRunExtension = (
     throw new Error("Typed-run extension requires materialized text");
   }
   const previousLength = item.content.length;
+  // Segmented records may hide deleted units: the effect document offset is
+  // the effect-visible width, not the full content length.
+  const previousEffectLength = item.segmented?.effectLength ?? previousLength;
   item.content += insertedText;
   const visibility = item.segmented;
   if (visibility !== undefined) {
@@ -102,7 +105,7 @@ export const applyTypedRunExtension = (
     return null;
   }
 
-  const effectIndex = deps.itemToEffectIndex(item) + previousLength;
+  const effectIndex = deps.itemToEffectIndex(item) + previousEffectLength;
   deps.pendingInsert.append(effectIndex, insertedText, deps.applyPendingSplice);
   return effectIndex;
 };

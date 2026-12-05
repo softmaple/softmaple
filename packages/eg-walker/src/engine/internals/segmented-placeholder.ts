@@ -214,7 +214,13 @@ export class SegmentedPlaceholderState<Owner extends object> {
       this.bubbleSegmentByPriority(appended);
     }
     this.contentLength = oldLength + additionalLength;
-    for (const slice of this.slicesOverlapping(oldLength, this.contentLength)) {
+    // Select the slice that owns the last unit before the old boundary. The
+    // open range [oldLength, newLength) does not overlap a slice that ends
+    // exactly at oldLength (`end > start` in slicesOverlapping).
+    for (const slice of this.slicesOverlapping(
+      Math.max(0, oldLength - 1),
+      oldLength,
+    )) {
       if (slice.end === oldLength) {
         slice.setEnd(this.contentLength);
         this.refreshSlice(slice);

@@ -202,6 +202,10 @@ export class IndexedSequence<T extends IndexedSequenceItem<T>> {
     this.sequenceOpProfiling = true;
   }
 
+  isSequenceOpProfilingEnabled(): boolean {
+    return this.sequenceOpProfiling;
+  }
+
   restoreStructuralOperationCount(count: number): void {
     this.structuralOperationCount = count;
     if (this.maintainOrder) {

@@ -45,6 +45,14 @@ interface SliceNode<Owner extends object> {
 }
 
 /**
+ * Logical prepare/effect backend for a physical visibility slice. Satisfied by
+ * checkpoint treaps and by the Phase 6 compact ordinary RLE representation.
+ */
+export type VisibilityStateBackend<Owner extends object> =
+  | SegmentedPlaceholderState<Owner>
+  | import("./compact-ordinary-visibility").CompactOrdinaryVisibilityState<Owner>;
+
+/**
  * A physical ranked-sequence record backed by a range in a segmented
  * placeholder. The owner is attached after the engine has constructed the
  * corresponding CRDT item, avoiding a constructor cycle between the two.
@@ -56,7 +64,7 @@ export class PlaceholderPhysicalSlice<Owner extends object> {
   private cachedEffectLength = 0;
 
   constructor(
-    readonly state: SegmentedPlaceholderState<Owner>,
+    readonly state: VisibilityStateBackend<Owner>,
     readonly start: number,
     end: number,
   ) {

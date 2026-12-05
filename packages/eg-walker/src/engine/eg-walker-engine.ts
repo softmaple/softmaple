@@ -37,6 +37,8 @@ import {
   type IncrementalApplyResult,
   type IntegrationScanBudget,
   type ItemKey,
+  OrdinaryDeleteSegmentation,
+  type OrdinaryDeleteSegmentation as OrdinaryDeleteSegmentationMode,
   visibilitySliceOf,
 } from "./internals/engine-types";
 import { EngineEventSet } from "./internals/engine-event-set";
@@ -57,7 +59,11 @@ import {
   RopeRecordContent,
 } from "./internals/record-content";
 import { RecordSplitter } from "./internals/record-splitter";
-import { SegmentedPlaceholderState } from "./internals/segmented-placeholder";
+import { CompactOrdinaryVisibilityState } from "./internals/compact-ordinary-visibility";
+import {
+  SegmentedPlaceholderState,
+  type VisibilityStateBackend,
+} from "./internals/segmented-placeholder";
 import {
   ItemIdCodec,
   recordsFromCompactRecords,
@@ -72,7 +78,9 @@ export type {
   GeneratedDocument,
   GenerateOptions,
   IncrementalApplyResult,
+  OrdinaryDeleteSegmentation as OrdinaryDeleteSegmentationMode,
 } from "./internals/engine-types";
+export { OrdinaryDeleteSegmentation } from "./internals/engine-types";
 export {
   recordsFromCompactDeleteTargets,
   type CompactDeleteTargetRecords,
@@ -167,7 +175,7 @@ export class EgWalkerEngine {
   private readonly originLeftIndex = new OriginLeftIndex();
   private readonly deleteTargets = new DeleteTargetIndex();
   private readonly segmentedPlaceholders = new Set<
-    SegmentedPlaceholderState<AugmentedCRDTItem>
+    VisibilityStateBackend<AugmentedCRDTItem>
   >();
   private readonly sequence = new IndexedSequence<AugmentedCRDTItem>(
     (item) => {
@@ -263,7 +271,8 @@ export class EgWalkerEngine {
   private integrationScanProbes = 0;
   private prepareViewMayContainSurrogatePairs = false;
   private deferTextMaterialization = false;
-  private experimentalSegmentedOrdinaryDeletes = false;
+  private ordinaryDeleteSegmentation: OrdinaryDeleteSegmentationMode =
+    OrdinaryDeleteSegmentation.Off;
   private packedReplayPlan: PackedCriticalReplayPlan | null = null;
   private objectInsertTail: AugmentedCRDTItem | null = null;
   private objectInsertNextPrepareIndex = -1;
@@ -275,7 +284,7 @@ export class EgWalkerEngine {
    * A placeholder prepare adjustment collected over delete targets with
    * adjacent ranges; see {@link collectPlaceholderPrepareRange}.
    */
-  private pendingPlaceholderState: SegmentedPlaceholderState<AugmentedCRDTItem> | null =
+  private pendingPlaceholderState: VisibilityStateBackend<AugmentedCRDTItem> | null =
     null;
   private pendingPlaceholderStart = 0;
   private pendingPlaceholderEnd = 0;
@@ -357,6 +366,7 @@ export class EgWalkerEngine {
     graph: EventGraph,
     initialVersion: ReadonlySet<EventId>,
     initialTextBuffer: PersistentUtf16Rope,
+    options: GenerateOptions = {},
   ): GeneratedDocument {
     return runSteps(
       this.generatePackedSectionRangeSteps(
@@ -367,6 +377,7 @@ export class EgWalkerEngine {
         initialVersion,
         initialTextBuffer,
         Number.POSITIVE_INFINITY,
+        options,
       ),
     );
   }
@@ -388,6 +399,7 @@ export class EgWalkerEngine {
     initialVersion: ReadonlySet<EventId>,
     initialTextBuffer: PersistentUtf16Rope,
     chunkEvents: number,
+    options: GenerateOptions = {},
   ): Steps<GeneratedDocument> {
     if (!(chunkEvents >= 1)) {
       throw new RangeError(
@@ -398,6 +410,7 @@ export class EgWalkerEngine {
     const endOrderIndex = plan.sectionEndAt(endSectionIndex - 1);
     const eventCount = endOrderIndex - startOrderIndex;
     this.resetState("", {
+      ...options,
       initialVersion,
       initialTextBuffer,
       eventGraph: graph,
@@ -1145,7 +1158,7 @@ export class EgWalkerEngine {
   }
 
   private ownerOfSegmentedState(
-    state: SegmentedPlaceholderState<AugmentedCRDTItem>,
+    state: VisibilityStateBackend<AugmentedCRDTItem>,
     absoluteOffset: number,
   ): AugmentedCRDTItem | null {
     for (const item of this.sequence.toArray()) {
@@ -2068,7 +2081,7 @@ export class EgWalkerEngine {
       landing.offsetInRecord === 0 &&
       appendedEvents >= candidate.content.length;
     if (
-      this.experimentalSegmentedOrdinaryDeletes &&
+      this.ordinaryDeleteSegmentation !== OrdinaryDeleteSegmentation.Off &&
       visibility === undefined &&
       !coversWholeRecord &&
       candidate.agent !== PLACEHOLDER_AGENT &&
@@ -2227,8 +2240,8 @@ export class EgWalkerEngine {
       options.integrationMode === "linear-oracle";
     this.integrationScanBudget =
       options.integrationScanBudget ?? DEFAULT_INTEGRATION_SCAN_BUDGET;
-    this.experimentalSegmentedOrdinaryDeletes =
-      options.experimentalSegmentedOrdinaryDeletes === true;
+    this.ordinaryDeleteSegmentation =
+      resolveOrdinaryDeleteSegmentation(options);
     this.integrationScanProbes = 0;
     this.objectInsertTail = null;
     this.objectInsertNextPrepareIndex = -1;
@@ -2313,15 +2326,15 @@ export class EgWalkerEngine {
   private tryEnsureOrdinarySegmented(
     item: AugmentedCRDTItem,
   ): NonNullable<AugmentedCRDTItem["segmented"]> | null {
-    if (!this.experimentalSegmentedOrdinaryDeletes) {
+    if (this.ordinaryDeleteSegmentation === OrdinaryDeleteSegmentation.Off) {
       return null;
     }
     return this.ensureOrdinarySegmented(item);
   }
 
   /**
-   * Attach placeholder-style prepare/effect segmentation to an ordinary
-   * multi-unit record so partial deletes can update cover without
+   * Attach prepare/effect segmentation to an ordinary multi-unit record so
+   * partial deletes can update cover without
    * {@link RecordSplitReason.DeleteIsolate}.
    */
   private ensureOrdinarySegmented(
@@ -2352,11 +2365,21 @@ export class EgWalkerEngine {
       );
     }
 
-    const state = new SegmentedPlaceholderState<AugmentedCRDTItem>(
-      item.content.length,
-      formatPlaceholderId(this.placeholderCounter++),
-      () => formatPlaceholderId(this.placeholderCounter++),
-    );
+    const allocateSegmentId = (): EventId =>
+      formatPlaceholderId(this.placeholderCounter++);
+    const initialId = allocateSegmentId();
+    const state: VisibilityStateBackend<AugmentedCRDTItem> =
+      this.ordinaryDeleteSegmentation === OrdinaryDeleteSegmentation.Compact
+        ? new CompactOrdinaryVisibilityState<AugmentedCRDTItem>(
+            item.content.length,
+            initialId,
+            allocateSegmentId,
+          )
+        : new SegmentedPlaceholderState<AugmentedCRDTItem>(
+            item.content.length,
+            initialId,
+            allocateSegmentId,
+          );
     const slice = state.createInitialPhysicalSlice();
     slice.attachOwner(item);
     item.segmented = slice;
@@ -2650,7 +2673,7 @@ export class EgWalkerEngine {
    * from a concurrent delete of the same character, starts a new one.
    */
   private collectPlaceholderPrepareRange(
-    state: SegmentedPlaceholderState<AugmentedCRDTItem>,
+    state: VisibilityStateBackend<AugmentedCRDTItem>,
     start: number,
     end: number,
     delta: 1 | -1,
@@ -2851,6 +2874,17 @@ export class EgWalkerEngine {
     return this.items.require(itemId);
   }
 }
+
+const resolveOrdinaryDeleteSegmentation = (
+  options: GenerateOptions,
+): OrdinaryDeleteSegmentationMode => {
+  if (options.ordinaryDeleteSegmentation !== undefined) {
+    return options.ordinaryDeleteSegmentation;
+  }
+  return options.experimentalSegmentedOrdinaryDeletes === true
+    ? OrdinaryDeleteSegmentation.Treap
+    : OrdinaryDeleteSegmentation.Off;
+};
 
 const inferNextPlaceholderCounter = (
   items: ReadonlyArray<AugmentedCRDTItem>,

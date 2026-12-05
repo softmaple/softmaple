@@ -1,7 +1,10 @@
 import { describe, expect, it } from "vitest";
 
 import { OPERATION_TYPE } from "../constants/operation-types";
-import { EgWalkerEngine } from "../engine/eg-walker-engine";
+import {
+  EgWalkerEngine,
+  OrdinaryDeleteSegmentation,
+} from "../engine/eg-walker-engine";
 import { EventGraph } from "../graph/event-graph";
 import type { GraphEvent } from "../types";
 
@@ -175,5 +178,81 @@ describe("Phase 5 delete segmentation", () => {
     expect(after.peakSequenceRecordCount).toBe(afterFirst);
     expect(after.recordSplitCount).toBe(splitsAfterFirst);
     expect(after.recordSplitByReason.deleteIsolate).toBe(0);
+  });
+});
+
+describe("Phase 6 compact ordinary delete segmentation", () => {
+  it("matches treap text and avoids deleteIsolate", () => {
+    const events: GraphEvent[] = [
+      ...typedEvents("alice", 0, "abcdefgh"),
+      {
+        id: "alice:8",
+        parentVersion: new Set(["alice:7"]),
+        operation: { type: OPERATION_TYPE.DELETE, index: 2, length: 3 },
+        timestamp: 8,
+      },
+    ];
+
+    const treap = new EgWalkerEngine().generate(events, "", {
+      eventOrder: events,
+      ordinaryDeleteSegmentation: OrdinaryDeleteSegmentation.Treap,
+    });
+    const compact = new EgWalkerEngine().generate(events, "", {
+      eventOrder: events,
+      ordinaryDeleteSegmentation: OrdinaryDeleteSegmentation.Compact,
+    });
+
+    expect(compact.text).toBe(treap.text);
+    expect(compact.text).toBe("abfgh");
+    expect(compact.stats.recordSplitByReason.deleteIsolate).toBe(0);
+    expect(compact.stats.sequenceRecordCount).toBe(1);
+  });
+
+  it("matches treap prepare/effect after overlapping deletes and transitions", () => {
+    const events: GraphEvent[] = [
+      ...typedEvents("alice", 0, "abcdefgh"),
+      {
+        id: "bob:0",
+        parentVersion: new Set(["alice:7"]),
+        operation: { type: OPERATION_TYPE.DELETE, index: 2, length: 4 },
+        timestamp: 100,
+      },
+      {
+        id: "carol:0",
+        parentVersion: new Set(["alice:7"]),
+        operation: { type: OPERATION_TYPE.DELETE, index: 3, length: 4 },
+        timestamp: 101,
+      },
+    ];
+    const graph = EventGraph.fromEvents(events);
+    const make = (mode: "treap" | "compact") => {
+      const engine = new EgWalkerEngine();
+      engine.generate(events, "", {
+        eventOrder: events,
+        eventGraph: graph,
+        ordinaryDeleteSegmentation: mode,
+      });
+      return engine;
+    };
+
+    const treap = make(OrdinaryDeleteSegmentation.Treap);
+    const compact = make(OrdinaryDeleteSegmentation.Compact);
+    expect(compact.getText()).toBe(treap.getText());
+    expect(compact.getText()).toBe("abh");
+
+    for (const engine of [treap, compact]) {
+      engine.transitionPrepareView(new Set(["alice:7"]), graph);
+    }
+    expect(compact.getPrepareSlice(0, compact.getPrepareLength())).toBe(
+      treap.getPrepareSlice(0, treap.getPrepareLength()),
+    );
+
+    for (const engine of [treap, compact]) {
+      engine.transitionPrepareView(new Set(["bob:0", "carol:0"]), graph);
+    }
+    expect(compact.getPrepareSlice(0, compact.getPrepareLength())).toBe(
+      treap.getPrepareSlice(0, treap.getPrepareLength()),
+    );
+    expect(compact.getText()).toBe(treap.getText());
   });
 });

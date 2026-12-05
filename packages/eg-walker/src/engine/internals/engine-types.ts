@@ -264,11 +264,22 @@ export interface GenerateOptions {
    */
   readonly integrationScanBudget?: IntegrationScanBudget;
   /**
+   * Experimental ordinary-record delete segmentation backend.
+   *
+   * - `"off"` (default): Phase 4 physical {@link RecordSplitReason.DeleteIsolate}.
+   * - `"treap"`: Phase 5 A′ reuse of {@link SegmentedPlaceholderState}.
+   * - `"compact"`: Phase 6 flat RLE / SoA segment storage.
+   *
+   * Prefer this over {@link experimentalSegmentedOrdinaryDeletes}.
+   */
+  readonly ordinaryDeleteSegmentation?: OrdinaryDeleteSegmentation;
+  /**
    * Experimental: attach placeholder-style prepare/effect segmentation to
    * ordinary typed-run and insert-run records on partial deletes so those
    * deletes avoid {@link RecordSplitReason.DeleteIsolate}.
    *
-   * Defaults to `false`. Phase 5 A/B on paper A2 eliminated delete-isolate
+   * Defaults to `false`. Alias for `ordinaryDeleteSegmentation: "treap"` when
+   * that field is omitted. Phase 5 A/B on paper A2 eliminated delete-isolate
    * splits and cut peak records ~83%, but end-to-end apply latency regressed
    * (~+24% median) because treap segment updates outweighed avoided B-tree
    * splits. Kept opt-in for further representation work; do not enable in
@@ -276,6 +287,18 @@ export interface GenerateOptions {
    */
   readonly experimentalSegmentedOrdinaryDeletes?: boolean;
 }
+
+/**
+ * Backend used when ordinary multi-unit records absorb partial deletes without
+ * {@link RecordSplitReason.DeleteIsolate}.
+ */
+export const OrdinaryDeleteSegmentation = {
+  Off: "off",
+  Treap: "treap",
+  Compact: "compact",
+} as const;
+export type OrdinaryDeleteSegmentation =
+  (typeof OrdinaryDeleteSegmentation)[keyof typeof OrdinaryDeleteSegmentation];
 
 /**
  * Probes the adaptive conflict scan may spend since the engine's last reset

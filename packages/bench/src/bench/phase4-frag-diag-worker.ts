@@ -4,9 +4,10 @@ import { performance } from "node:perf_hooks";
 import { EgWalkerReplica } from "@softmaple/eg-walker";
 
 import { loadPaperTraceCausalBatches } from "./paper-trace-causal-batches";
+import { parseDatasetList } from "./paper-traces";
 
 const paperRoot = process.argv[2];
-const datasets = (process.argv[3] ?? "A2,C1,C2,S3").split(",");
+const datasets = parseDatasetList(process.argv[3] ?? "A2,C1,C2,S3");
 if (!paperRoot) {
   throw new Error("usage: phase4-frag-diag-worker <paper-root> [datasets]");
 }

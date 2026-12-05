@@ -41,6 +41,11 @@ export interface InsertHandlerDeps {
   readonly integrationScanLimit: () => number;
   /** Formats an item's event ID for the linear scan's tie-breaks. */
   readonly eventIdOf: (item: AugmentedCRDTItem) => EventId;
+  /**
+   * When true, typed-run extension may append onto ordinary records that
+   * already carry segmented delete/effect state.
+   */
+  readonly allowSegmentedTypedRunExtension: () => boolean;
 }
 
 export interface InsertTailResult {
@@ -61,6 +66,7 @@ export const canExtendTypedRun = (
   startSequence: number,
   additionalLength: number,
   deps: InsertHandlerDeps,
+  allowSegmentedExtension = false,
 ): boolean =>
   typeof item.content === "string" &&
   item.run &&
@@ -68,7 +74,7 @@ export const canExtendTypedRun = (
   item.sequence + item.content.length === startSequence &&
   item.prepareState === 1 &&
   !item.everDeleted &&
-  item.segmented === undefined &&
+  (item.segmented === undefined || allowSegmentedExtension) &&
   !deps.originLeftIndex.has(item.id) &&
   deps.eventItems.canExtendRunItem(item, additionalLength);
 
@@ -87,6 +93,10 @@ export const applyTypedRunExtension = (
   }
   const previousLength = item.content.length;
   item.content += insertedText;
+  const visibility = item.segmented;
+  if (visibility !== undefined) {
+    visibility.state.extendContentLength(insertedText.length);
+  }
   deps.sequence.updateItem(item);
   if (deferTextMaterialization) {
     return null;
@@ -236,6 +246,7 @@ export const applyInsert = (
       eventSequence,
       insertedText.length,
       deps,
+      deps.allowSegmentedTypedRunExtension(),
     )
   ) {
     const effectIndex = applyTypedRunExtension(

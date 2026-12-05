@@ -300,6 +300,10 @@ interface ReplicaConstructorOptions {
    * Alias for `ordinaryDeleteSegmentation: "treap"` when that field is omitted.
    */
   readonly experimentalSegmentedOrdinaryDeletes?: boolean;
+  /**
+   * Allow typed-run extension onto segmented ordinary records during replay.
+   */
+  readonly experimentalSegmentedTypedRunExtension?: boolean;
 }
 
 /**
@@ -515,6 +519,7 @@ export class EgWalkerReplica {
   );
   private readonly partialReplayer = new PartialReplayManager();
   private readonly ordinaryDeleteSegmentation: OrdinaryDeleteSegmentationMode;
+  private readonly experimentalSegmentedTypedRunExtension: boolean;
 
   constructor(
     private readonly replicaId: string,
@@ -533,6 +538,8 @@ export class EgWalkerReplica {
     this.deferLocalReplay = options.deferLocalReplay ?? false;
     this.ordinaryDeleteSegmentation =
       resolveReplicaOrdinaryDeleteSegmentation(options);
+    this.experimentalSegmentedTypedRunExtension =
+      options.experimentalSegmentedTypedRunExtension === true;
     this.restoredSequenceRecords = options.restoredSequenceRecords ?? null;
     this.restoredDeleteTargets = options.restoredDeleteTargets ?? null;
     this.engine = options.restoredEngine ?? null;
@@ -1777,6 +1784,8 @@ export class EgWalkerReplica {
   private engineGenerateOptions(): GenerateOptions {
     return {
       ordinaryDeleteSegmentation: this.ordinaryDeleteSegmentation,
+      experimentalSegmentedTypedRunExtension:
+        this.experimentalSegmentedTypedRunExtension,
     };
   }
 

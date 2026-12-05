@@ -273,6 +273,7 @@ export class EgWalkerEngine {
   private deferTextMaterialization = false;
   private ordinaryDeleteSegmentation: OrdinaryDeleteSegmentationMode =
     OrdinaryDeleteSegmentation.Off;
+  private experimentalSegmentedTypedRunExtension = false;
   private packedReplayPlan: PackedCriticalReplayPlan | null = null;
   private objectInsertTail: AugmentedCRDTItem | null = null;
   private objectInsertNextPrepareIndex = -1;
@@ -1498,6 +1499,7 @@ export class EgWalkerEngine {
         firstSequence,
         appendedEvents,
         this.insertDeps,
+        this.experimentalSegmentedTypedRunExtension,
       )
     ) {
       return startEventIndex;
@@ -1978,6 +1980,7 @@ export class EgWalkerEngine {
         firstSequence,
         appendedEvents,
         this.insertDeps,
+        this.experimentalSegmentedTypedRunExtension,
       )
     ) {
       return startOrderIndex;
@@ -2242,6 +2245,8 @@ export class EgWalkerEngine {
       options.integrationScanBudget ?? DEFAULT_INTEGRATION_SCAN_BUDGET;
     this.ordinaryDeleteSegmentation =
       resolveOrdinaryDeleteSegmentation(options);
+    this.experimentalSegmentedTypedRunExtension =
+      options.experimentalSegmentedTypedRunExtension === true;
     this.integrationScanProbes = 0;
     this.objectInsertTail = null;
     this.objectInsertNextPrepareIndex = -1;
@@ -2836,6 +2841,8 @@ export class EgWalkerEngine {
       this.integrationScanBudget.initial +
       this.integrationScanBudget.perRecord * this.sequence.length -
       this.integrationScanProbes,
+    allowSegmentedTypedRunExtension: () =>
+      this.experimentalSegmentedTypedRunExtension,
   };
 
   private readonly deleteDeps: DeleteHandlerDeps = {

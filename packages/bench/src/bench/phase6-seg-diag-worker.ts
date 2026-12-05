@@ -9,9 +9,10 @@ import { parseDatasetList } from "./paper-traces";
 const paperRoot = process.argv[2];
 const datasets = parseDatasetList(process.argv[3] ?? "A2");
 const modeArg = process.argv[4] ?? "off";
+const typedExtArg = process.argv[5] ?? "0";
 if (!paperRoot) {
   throw new Error(
-    "usage: phase6-seg-diag-worker <paper-root> [datasets] [off|treap|compact]",
+    "usage: phase6-seg-diag-worker <paper-root> [datasets] [off|treap|compact] [typedExt 0|1]",
   );
 }
 
@@ -21,6 +22,7 @@ const mode =
     : (() => {
         throw new Error(`unknown mode ${modeArg}`);
       })();
+const typedExt = typedExtArg === "1" || typedExtArg === "true";
 
 for (const dataset of datasets) {
   const loadStarted = performance.now();
@@ -30,11 +32,14 @@ for (const dataset of datasets) {
   const loadMs = performance.now() - loadStarted;
 
   const replica = new EgWalkerReplica(
-    `phase6-seg:${dataset}:${mode}`,
+    `phase6-seg:${dataset}:${mode}:ext${typedExt ? 1 : 0}`,
     "",
     undefined,
     // ReplicaConstructorOptions is package-private; pass through for diag.
-    { ordinaryDeleteSegmentation: mode } as never,
+    {
+      ordinaryDeleteSegmentation: mode,
+      experimentalSegmentedTypedRunExtension: typedExt,
+    } as never,
   );
 
   const applyStarted = performance.now();
@@ -65,6 +70,7 @@ for (const dataset of datasets) {
     JSON.stringify({
       dataset,
       mode,
+      typedExt,
       loadMs,
       applyMs,
       processWallMs: loadMs + applyMs,

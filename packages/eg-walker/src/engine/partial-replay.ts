@@ -38,6 +38,7 @@ export interface PartialReplayOptions {
   readonly collectTransformedOperations?: boolean;
   readonly ordinaryDeleteSegmentation?: GenerateOptions["ordinaryDeleteSegmentation"];
   readonly experimentalSegmentedOrdinaryDeletes?: boolean;
+  readonly experimentalSegmentedTypedRunExtension?: boolean;
 }
 
 /**
@@ -89,6 +90,8 @@ export class PartialReplayManager {
       ordinaryDeleteSegmentation: options.ordinaryDeleteSegmentation,
       experimentalSegmentedOrdinaryDeletes:
         options.experimentalSegmentedOrdinaryDeletes,
+      experimentalSegmentedTypedRunExtension:
+        options.experimentalSegmentedTypedRunExtension,
     });
     const textBuffer = generated.textBuffer;
 

@@ -37,6 +37,7 @@ import {
   type IncrementalApplyResult,
   type IntegrationScanBudget,
   type ItemKey,
+  visibilitySliceOf,
 } from "./internals/engine-types";
 import { EngineEventSet } from "./internals/engine-event-set";
 import { EventItemIndex } from "./internals/event-item-index";
@@ -169,23 +170,41 @@ export class EgWalkerEngine {
     SegmentedPlaceholderState<AugmentedCRDTItem>
   >();
   private readonly sequence = new IndexedSequence<AugmentedCRDTItem>(
-    (item) =>
-      item.placeholder?.prepareLength ??
-      (item.prepareState === 1 ? item.content.length : 0),
-    (item) =>
-      item.placeholder?.effectLength ??
-      (item.everDeleted ? 0 : item.content.length),
+    (item) => {
+      const visibility = visibilitySliceOf(item);
+      if (visibility === undefined) {
+        return item.prepareState === 1 ? item.content.length : 0;
+      }
+      // Checkpoint placeholders have no insert event to retreat; ordinary
+      // segmented records keep insert-level prepare on the scalar and delete
+      // cover in the visibility tree.
+      if (item.placeholder !== undefined) {
+        return visibility.prepareLength;
+      }
+      return item.prepareState === 1 ? visibility.prepareLength : 0;
+    },
+    (item) => {
+      const visibility = visibilitySliceOf(item);
+      return (
+        visibility?.effectLength ?? (item.everDeleted ? 0 : item.content.length)
+      );
+    },
     [],
     (item) =>
-      item.placeholder === undefined ? (item.prepareState === 0 ? 0 : 1) : 1,
+      visibilitySliceOf(item) === undefined
+        ? item.prepareState === 0
+          ? 0
+          : 1
+        : item.placeholder !== undefined || item.prepareState !== 0
+          ? 1
+          : 0,
     true,
-    (item, visibleOffset, kind) =>
-      kind === "prepare" && item.placeholder !== undefined
-        ? item.placeholder.state.contentOffsetAtPrepareRank(
-            item.placeholder,
-            visibleOffset,
-          )
-        : visibleOffset,
+    (item, visibleOffset, kind) => {
+      const visibility = visibilitySliceOf(item);
+      return kind === "prepare" && visibility !== undefined
+        ? visibility.state.contentOffsetAtPrepareRank(visibility, visibleOffset)
+        : visibleOffset;
+    },
   );
   private readonly fugueOrder = new FugueOrderIndex(
     this.sequence,
@@ -244,6 +263,7 @@ export class EgWalkerEngine {
   private integrationScanProbes = 0;
   private prepareViewMayContainSurrogatePairs = false;
   private deferTextMaterialization = false;
+  private experimentalSegmentedOrdinaryDeletes = false;
   private packedReplayPlan: PackedCriticalReplayPlan | null = null;
   private objectInsertTail: AugmentedCRDTItem | null = null;
   private objectInsertNextPrepareIndex = -1;
@@ -787,17 +807,17 @@ export class EgWalkerEngine {
       if (item === undefined) {
         throw new Error(`Missing prepare record at index ${index}`);
       }
-      const placeholder = item.placeholder;
-      if (placeholder !== undefined) {
-        const ranges = placeholder.state.collectPrepareVisibleRanges(
-          placeholder.start + landing.offsetInRecord,
-          placeholder.end,
+      const visibility = visibilitySliceOf(item);
+      if (visibility !== undefined) {
+        const ranges = visibility.state.collectPrepareVisibleRanges(
+          visibility.start + landing.offsetInRecord,
+          visibility.end,
           end - index,
         );
         let visibleLength = 0;
         for (const range of ranges) {
-          const localStart = range.start - placeholder.start;
-          const localEnd = range.end - placeholder.start;
+          const localStart = range.start - visibility.start;
+          const localEnd = range.end - visibility.start;
           parts.push(
             materializeRecordContent(item.content, localStart, localEnd),
           );
@@ -905,57 +925,153 @@ export class EgWalkerEngine {
 
     const rightBoundaryAliases = new Map<EventId, EventId>();
     for (const item of items) {
-      const placeholder = item.placeholder;
-      if (placeholder === undefined) {
+      const visibility = visibilitySliceOf(item);
+      if (visibility === undefined) {
         continue;
       }
-      const segments = placeholder.state.logicalSegmentsInRange(
-        placeholder.start,
-        placeholder.end,
+      const segments = visibility.state.logicalSegmentsInRange(
+        visibility.start,
+        visibility.end,
       );
       const rightmost = segments.at(-1);
-      if (rightmost !== undefined) {
-        rightBoundaryAliases.set(this.codec.itemIdOf(item), rightmost.id);
+      if (rightmost === undefined) {
+        continue;
       }
+      const rightmostId =
+        item.placeholder !== undefined
+          ? rightmost.id
+          : this.ordinarySegmentRecordId(
+              item,
+              rightmost.start - visibility.start,
+            );
+      rightBoundaryAliases.set(this.codec.itemIdOf(item), rightmostId);
     }
 
     const records: EngineSequenceRecord[] = [];
     for (const item of items) {
       const placeholder = item.placeholder;
-      if (placeholder === undefined) {
-        const record = this.codec.recordFromItem(item, itemAt);
-        const originLeft =
-          record.originLeft === null
-            ? null
-            : (rightBoundaryAliases.get(record.originLeft) ??
-              record.originLeft);
-        records.push(
-          originLeft === record.originLeft ? record : { ...record, originLeft },
-        );
+      if (placeholder !== undefined) {
+        for (const segment of placeholder.state.logicalSegmentsInRange(
+          placeholder.start,
+          placeholder.end,
+        )) {
+          records.push({
+            id: segment.id,
+            eventId: PLACEHOLDER_EVENT_ID,
+            content: materializeRecordContent(
+              item.content,
+              segment.start - placeholder.start,
+              segment.end - placeholder.start,
+            ),
+            originLeft: null,
+            originRight: null,
+            everDeleted: segment.everDeleted,
+            prepareState: segment.prepareState,
+            run: null,
+          });
+        }
         continue;
       }
 
-      for (const segment of placeholder.state.logicalSegmentsInRange(
-        placeholder.start,
-        placeholder.end,
-      )) {
-        records.push({
-          id: segment.id,
-          eventId: PLACEHOLDER_EVENT_ID,
-          content: materializeRecordContent(
-            item.content,
-            segment.start - placeholder.start,
-            segment.end - placeholder.start,
-          ),
-          originLeft: null,
-          originRight: null,
-          everDeleted: segment.everDeleted,
-          prepareState: segment.prepareState,
-          run: null,
-        });
+      const segmented = item.segmented;
+      if (segmented !== undefined) {
+        let previousId: EventId | null = null;
+        if (item.originLeft !== null) {
+          const originLeftId = this.codec.itemIdOf(
+            this.items.require(item.originLeft),
+          );
+          previousId = rightBoundaryAliases.get(originLeftId) ?? originLeftId;
+        }
+        for (const segment of segmented.state.logicalSegmentsInRange(
+          segmented.start,
+          segmented.end,
+        )) {
+          const localStart = segment.start - segmented.start;
+          const localEnd = segment.end - segmented.start;
+          const record = this.ordinarySegmentRecord(
+            item,
+            localStart,
+            localEnd,
+            segment.everDeleted,
+            segment.prepareState,
+            previousId,
+          );
+          records.push(record);
+          previousId = record.id;
+        }
+        continue;
       }
+
+      const record = this.codec.recordFromItem(item, itemAt);
+      const originLeft =
+        record.originLeft === null
+          ? null
+          : (rightBoundaryAliases.get(record.originLeft) ?? record.originLeft);
+      records.push(
+        originLeft === record.originLeft ? record : { ...record, originLeft },
+      );
     }
     return records;
+  }
+
+  private ordinarySegmentRecordId(
+    item: AugmentedCRDTItem,
+    localStart: number,
+  ): EventId {
+    if (item.run) {
+      const eventId = `${this.graph.agentTable.nameOf(item.agent)}:${item.sequence + localStart}`;
+      return `${eventId}:0`;
+    }
+    const eventId = this.codec.eventIdOf(item);
+    return `${eventId}:${item.offset + localStart}`;
+  }
+
+  private ordinarySegmentRecord(
+    item: AugmentedCRDTItem,
+    localStart: number,
+    localEnd: number,
+    everDeleted: boolean,
+    prepareState: number,
+    originLeft: EventId | null,
+  ): EngineSequenceRecord {
+    const content = materializeRecordContent(
+      item.content,
+      localStart,
+      localEnd,
+    );
+    if (item.run) {
+      const startSequence = item.sequence + localStart;
+      const replicaId = this.graph.agentTable.nameOf(item.agent);
+      const eventId = `${replicaId}:${startSequence}`;
+      return {
+        id: `${eventId}:0`,
+        eventId,
+        content,
+        originLeft,
+        originRight:
+          item.originRight === null
+            ? null
+            : this.codec.itemIdOf(this.items.require(item.originRight)),
+        everDeleted,
+        prepareState,
+        run: { replicaId, startSequence },
+      };
+    }
+    const eventId = this.codec.eventIdOf(item);
+    const offset = item.offset + localStart;
+    return {
+      id: `${eventId}:${offset}`,
+      eventId,
+      content,
+      originLeft,
+      originRight:
+        item.originRight === null
+          ? null
+          : this.codec.itemIdOf(this.items.require(item.originRight)),
+      everDeleted,
+      prepareState,
+      run: null,
+    };
   }
 
   getDeleteTargetRecords(): DeleteTargetRecord[] {
@@ -966,7 +1082,25 @@ export class EgWalkerEngine {
       (target) =>
         target.state
           .logicalSegmentsInRange(target.start, target.end)
-          .map(({ id }) => id),
+          .map((segment) => {
+            const owner = this.ownerOfSegmentedState(
+              target.state,
+              segment.start,
+            );
+            if (owner === null || owner.placeholder !== undefined) {
+              return segment.id;
+            }
+            const segmented = owner.segmented;
+            if (segmented === undefined) {
+              throw new Error(
+                `Missing ordinary segmented slice for item ${owner.id}`,
+              );
+            }
+            return this.ordinarySegmentRecordId(
+              owner,
+              segment.start - segmented.start,
+            );
+          }),
     );
     const records = entries.map((entry) => ({
       deleteEventId: this.graph.idAtLocalVersion(entry.deleteEvent),
@@ -979,16 +1113,23 @@ export class EgWalkerEngine {
     const order = new Map<EventId, number>();
     let rank = 0;
     this.sequence.forEach((item) => {
-      const placeholder = item.placeholder;
-      if (placeholder === undefined) {
+      const visibility = visibilitySliceOf(item);
+      if (visibility === undefined) {
         order.set(this.codec.itemIdOf(item), rank++);
         return;
       }
-      for (const segment of placeholder.state.logicalSegmentsInRange(
-        placeholder.start,
-        placeholder.end,
+      for (const segment of visibility.state.logicalSegmentsInRange(
+        visibility.start,
+        visibility.end,
       )) {
-        order.set(segment.id, rank++);
+        const id =
+          item.placeholder !== undefined
+            ? segment.id
+            : this.ordinarySegmentRecordId(
+                item,
+                segment.start - visibility.start,
+              );
+        order.set(id, rank++);
       }
     });
     return records.map((record) => ({
@@ -1001,6 +1142,24 @@ export class EgWalkerEngine {
           : leftRank - rightRank;
       }),
     }));
+  }
+
+  private ownerOfSegmentedState(
+    state: SegmentedPlaceholderState<AugmentedCRDTItem>,
+    absoluteOffset: number,
+  ): AugmentedCRDTItem | null {
+    for (const item of this.sequence.toArray()) {
+      const visibility = visibilitySliceOf(item);
+      if (
+        visibility !== undefined &&
+        visibility.state === state &&
+        absoluteOffset >= visibility.start &&
+        absoluteOffset < visibility.end
+      ) {
+        return item;
+      }
+    }
+    return null;
   }
 
   private materializeRunDeleteTargets(): void {
@@ -1858,16 +2017,17 @@ export class EgWalkerEngine {
       return startOrderIndex;
     }
 
-    const placeholder = candidate.placeholder;
+    let visibility = visibilitySliceOf(candidate);
     const availableEvents =
-      placeholder !== undefined
-        ? placeholder.state.prepareLengthInRange(
-            placeholder.start + landing.offsetInRecord,
-            placeholder.end,
+      visibility !== undefined
+        ? visibility.state.prepareLengthInRange(
+            visibility.start + landing.offsetInRecord,
+            visibility.end,
           )
         : candidate.run &&
             typeof candidate.content === "string" &&
-            candidate.prepareState === 1
+            candidate.prepareState === 1 &&
+            !candidate.everDeleted
           ? candidate.content.length - landing.offsetInRecord
           : 0;
     if (availableEvents < 2) {
@@ -1903,10 +2063,26 @@ export class EgWalkerEngine {
       orderIndex,
     );
 
-    if (placeholder !== undefined) {
-      const state = placeholder.state;
+    const coversWholeRecord =
+      visibility === undefined &&
+      landing.offsetInRecord === 0 &&
+      appendedEvents >= candidate.content.length;
+    if (
+      this.experimentalSegmentedOrdinaryDeletes &&
+      visibility === undefined &&
+      !coversWholeRecord &&
+      candidate.agent !== PLACEHOLDER_AGENT &&
+      candidate.run &&
+      !candidate.everDeleted &&
+      candidate.prepareState === 1
+    ) {
+      visibility = this.ensureOrdinarySegmented(candidate);
+    }
+
+    if (visibility !== undefined) {
+      const state = visibility.state;
       const result = state.deletePrepareVisibleUnitsInSlice(
-        placeholder,
+        visibility,
         landing.offsetInRecord,
         appendedEvents,
       );
@@ -1916,7 +2092,7 @@ export class EgWalkerEngine {
       }
       if (batchedEvents !== appendedEvents) {
         throw new Error(
-          `Packed placeholder delete run applied ${batchedEvents} of ${appendedEvents} events`,
+          `Packed segmented delete run applied ${batchedEvents} of ${appendedEvents} events`,
         );
       }
 
@@ -1938,7 +2114,7 @@ export class EgWalkerEngine {
       }
       if (consumed !== appendedEvents) {
         throw new Error(
-          `Packed placeholder delete run recorded ${consumed} of ${appendedEvents} events`,
+          `Packed segmented delete run recorded ${consumed} of ${appendedEvents} events`,
         );
       }
       this.sequence.updateItem(candidate);
@@ -2023,6 +2199,7 @@ export class EgWalkerEngine {
     this.graph = options.eventGraph ?? new EventGraph();
     this.eventItems.clear();
     this.deleteTargets.clear();
+    this.segmentedPlaceholders.clear();
     this.items.clear();
     this.originLeftIndex.clear();
     this.fugueOrder.clear(options.integrationMode === "indexed");
@@ -2050,6 +2227,8 @@ export class EgWalkerEngine {
       options.integrationMode === "linear-oracle";
     this.integrationScanBudget =
       options.integrationScanBudget ?? DEFAULT_INTEGRATION_SCAN_BUDGET;
+    this.experimentalSegmentedOrdinaryDeletes =
+      options.experimentalSegmentedOrdinaryDeletes === true;
     this.integrationScanProbes = 0;
     this.objectInsertTail = null;
     this.objectInsertNextPrepareIndex = -1;
@@ -2093,6 +2272,7 @@ export class EgWalkerEngine {
       prepareState: 1,
       run: false,
       placeholder: undefined,
+      segmented: undefined,
       external: undefined,
       sequenceLeaf: null,
       runNode: null,
@@ -2128,6 +2308,61 @@ export class EgWalkerEngine {
     placeholder.placeholder = slice;
     this.segmentedPlaceholders.add(state);
     this.sequence.updateItem(placeholder);
+  }
+
+  private tryEnsureOrdinarySegmented(
+    item: AugmentedCRDTItem,
+  ): NonNullable<AugmentedCRDTItem["segmented"]> | null {
+    if (!this.experimentalSegmentedOrdinaryDeletes) {
+      return null;
+    }
+    return this.ensureOrdinarySegmented(item);
+  }
+
+  /**
+   * Attach placeholder-style prepare/effect segmentation to an ordinary
+   * multi-unit record so partial deletes can update cover without
+   * {@link RecordSplitReason.DeleteIsolate}.
+   */
+  private ensureOrdinarySegmented(
+    item: AugmentedCRDTItem,
+  ): NonNullable<AugmentedCRDTItem["segmented"]> {
+    const existing = item.segmented;
+    if (existing !== undefined) {
+      return existing;
+    }
+    if (item.placeholder !== undefined) {
+      throw new Error(
+        `Ordinary segmented state cannot attach to checkpoint placeholder ${item.id}`,
+      );
+    }
+    if (item.agent === PLACEHOLDER_AGENT) {
+      throw new Error(
+        `Ordinary segmented state requires a non-placeholder record ${item.id}`,
+      );
+    }
+    if (item.content.length <= 1) {
+      throw new Error(
+        `Ordinary segmented state requires a multi-unit record ${item.id}`,
+      );
+    }
+    if (item.everDeleted || item.prepareState !== 1) {
+      throw new Error(
+        `Ordinary segmented state requires uniform prepare/effect scalars on ${item.id}`,
+      );
+    }
+
+    const state = new SegmentedPlaceholderState<AugmentedCRDTItem>(
+      item.content.length,
+      formatPlaceholderId(this.placeholderCounter++),
+      () => formatPlaceholderId(this.placeholderCounter++),
+    );
+    const slice = state.createInitialPhysicalSlice();
+    slice.attachOwner(item);
+    item.segmented = slice;
+    this.segmentedPlaceholders.add(state);
+    this.sequence.updateItem(item);
+    return slice;
   }
 
   /** Register a restored item under the event it names in its record. */
@@ -2299,7 +2534,8 @@ export class EgWalkerEngine {
 
   /**
    * Add `delta` to an item's prepare state and refresh its weights in the
-   * transition's weight batch.
+   * transition's weight batch. Ordinary segmented records keep this scalar as
+   * the insert-level prepare flag; delete cover lives in {@link segmented}.
    */
   private togglePrepareState(item: AugmentedCRDTItem, delta: 1 | -1): void {
     item.prepareState += delta;
@@ -2495,14 +2731,14 @@ export class EgWalkerEngine {
   private materializeEffectVisibleText(): PersistentUtf16Rope {
     return PersistentUtf16Rope.assemble((assembler) => {
       this.sequence.forEach((item) => {
-        const placeholder = item.placeholder;
-        if (placeholder !== undefined) {
-          for (const range of placeholder.state.collectEffectVisibleRanges(
-            placeholder.start,
-            placeholder.end,
+        const visibility = visibilitySliceOf(item);
+        if (visibility !== undefined) {
+          for (const range of visibility.state.collectEffectVisibleRanges(
+            visibility.start,
+            visibility.end,
           )) {
-            const start = range.start - placeholder.start;
-            const end = range.end - placeholder.start;
+            const start = range.start - visibility.start;
+            const end = range.end - visibility.start;
             if (typeof item.content === "string") {
               assembler.appendText(item.content.slice(start, end));
             } else {
@@ -2593,6 +2829,7 @@ export class EgWalkerEngine {
       }
       this.resultingText = this.resultingText.delete(index, length);
     },
+    ensureOrdinarySegmented: (item) => this.tryEnsureOrdinarySegmented(item),
   };
 
   private flushPendingInsert(): void {

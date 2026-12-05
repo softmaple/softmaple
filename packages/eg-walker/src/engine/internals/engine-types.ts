@@ -98,6 +98,33 @@ export interface ExternalItemIds {
   readonly eventId: EventId;
 }
 
+/**
+ * Why {@link RecordSplitter} carved one record into two.
+ *
+ * - `concurrentInsert`: an insert landed inside an existing multi-unit record.
+ * - `deleteIsolate`: a delete needed a middle slice of a multi-unit record.
+ * - `prepareIsolate`: retreat/advance needed a prepare-state boundary inside a
+ *   typed run (or similar) that the current single-`prepareState` representation
+ *   can only express by splitting.
+ */
+export const RecordSplitReason = {
+  ConcurrentInsert: "concurrentInsert",
+  DeleteIsolate: "deleteIsolate",
+  PrepareIsolate: "prepareIsolate",
+} as const;
+export type RecordSplitReason =
+  (typeof RecordSplitReason)[keyof typeof RecordSplitReason];
+
+export type RecordSplitByReason = {
+  readonly [Reason in RecordSplitReason]: number;
+};
+
+export const emptyRecordSplitByReason = (): RecordSplitByReason => ({
+  concurrentInsert: 0,
+  deleteIsolate: 0,
+  prepareIsolate: 0,
+});
+
 export interface EngineStats {
   readonly retreatCount: number;
   readonly advanceCount: number;
@@ -163,6 +190,12 @@ export interface EngineStats {
    * run-length record, or where a retreat or advance isolates part of one.
    */
   readonly recordSplitCount: number;
+  /**
+   * {@link recordSplitCount} broken down by why the splitter carved a record.
+   * Prepare-isolate splits are the main candidate for segmented prepare state;
+   * concurrent-insert and delete-isolate splits are usually structural.
+   */
+  readonly recordSplitByReason: RecordSplitByReason;
   /**
    * Prepare-state changes made by retreat and advance: one per record, or
    * per range of a segmented placeholder, however many events it covers.

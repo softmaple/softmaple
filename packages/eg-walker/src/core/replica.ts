@@ -1616,6 +1616,11 @@ export class EgWalkerReplica {
     readonly lifetimeFugueRebuilds: number;
     readonly lifetimeEngineEventsProcessed: number;
     readonly lifetimeRecordSplitCount: number;
+    readonly lifetimeRecordSplitByReason: {
+      readonly concurrentInsert: number;
+      readonly deleteIsolate: number;
+      readonly prepareIsolate: number;
+    };
     readonly lifetimePrepareToggleCount: number;
     readonly lifetimePlaceholderStructuralOperations: number;
     /**
@@ -1660,6 +1665,11 @@ export class EgWalkerReplica {
     /** Events the replay engines replayed: the nonlinear part of a cold replay. */
     readonly engineEventsProcessed: number;
     readonly recordSplitCount: number;
+    readonly recordSplitByReason: {
+      readonly concurrentInsert: number;
+      readonly deleteIsolate: number;
+      readonly prepareIsolate: number;
+    };
     readonly prepareToggleCount: number;
     readonly placeholderStructuralOperations: number;
   } {
@@ -1696,6 +1706,11 @@ export class EgWalkerReplica {
         (lifetimeStats?.eventsProcessed ?? 0) -
         this.restoredEngineEventBaseline,
       lifetimeRecordSplitCount: lifetimeStats?.recordSplitCount ?? 0,
+      lifetimeRecordSplitByReason: lifetimeStats?.recordSplitByReason ?? {
+        concurrentInsert: 0,
+        deleteIsolate: 0,
+        prepareIsolate: 0,
+      },
       lifetimePrepareToggleCount: lifetimeStats?.prepareToggleCount ?? 0,
       lifetimePlaceholderStructuralOperations:
         lifetimeStats?.placeholderStructuralOperations ?? 0,
@@ -1733,6 +1748,11 @@ export class EgWalkerReplica {
       sequenceTreeOperations: engineStats?.sequenceTreeOperations ?? 0,
       engineEventsProcessed: engineStats?.eventsProcessed ?? 0,
       recordSplitCount: engineStats?.recordSplitCount ?? 0,
+      recordSplitByReason: engineStats?.recordSplitByReason ?? {
+        concurrentInsert: 0,
+        deleteIsolate: 0,
+        prepareIsolate: 0,
+      },
       prepareToggleCount: engineStats?.prepareToggleCount ?? 0,
       placeholderStructuralOperations:
         engineStats?.placeholderStructuralOperations ?? 0,
@@ -4111,6 +4131,17 @@ const mergeEngineStats = (
     sequenceTreeOperations:
       aggregate.sequenceTreeOperations + next.sequenceTreeOperations,
     recordSplitCount: aggregate.recordSplitCount + next.recordSplitCount,
+    recordSplitByReason: {
+      concurrentInsert:
+        aggregate.recordSplitByReason.concurrentInsert +
+        next.recordSplitByReason.concurrentInsert,
+      deleteIsolate:
+        aggregate.recordSplitByReason.deleteIsolate +
+        next.recordSplitByReason.deleteIsolate,
+      prepareIsolate:
+        aggregate.recordSplitByReason.prepareIsolate +
+        next.recordSplitByReason.prepareIsolate,
+    },
     prepareToggleCount: aggregate.prepareToggleCount + next.prepareToggleCount,
     placeholderStructuralOperations:
       aggregate.placeholderStructuralOperations +

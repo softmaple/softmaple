@@ -2,10 +2,12 @@ import type { IndexedSequence } from "../indexed-sequence";
 import { DeleteTargetIndex } from "./delete-target-index";
 import {
   PLACEHOLDER_AGENT,
+  RecordSplitReason,
   placeholderSerialOf,
   type AugmentedCRDTItem,
   type ItemKey,
   type ItemTable,
+  type RecordSplitReason as RecordSplitReasonId,
 } from "./engine-types";
 import {
   EventItemIndex,
@@ -27,6 +29,7 @@ interface RecordSplitterDeps {
   readonly onRecordSplit?: (
     left: AugmentedCRDTItem,
     right: AugmentedCRDTItem,
+    reason: RecordSplitReasonId,
   ) => void;
 }
 
@@ -68,13 +71,14 @@ export class RecordSplitter {
       return position + (offsetInRecord > 0 ? 1 : 0);
     }
 
-    this.splitRecord(left, offsetInRecord);
+    this.splitRecord(left, offsetInRecord, RecordSplitReason.ConcurrentInsert);
     return position + 1;
   }
 
   private splitRecord(
     left: AugmentedCRDTItem,
     offsetInRecord: number,
+    reason: RecordSplitReasonId,
   ): AugmentedCRDTItem {
     const { sequence, items, originLeftIndex, deleteTargets } = this.deps;
     if (offsetInRecord <= 0 || offsetInRecord >= left.content.length) {
@@ -120,7 +124,7 @@ export class RecordSplitter {
     } else if (left.agent !== PLACEHOLDER_AGENT) {
       this.deps.eventItems.addSplitFragment(left.id, right.id);
     }
-    this.deps.onRecordSplit?.(left, right);
+    this.deps.onRecordSplit?.(left, right, reason);
     return right;
   }
 
@@ -139,10 +143,14 @@ export class RecordSplitter {
   ): AugmentedCRDTItem {
     let middle = candidate;
     if (offsetInRecord > 0) {
-      middle = this.splitRecord(candidate, offsetInRecord);
+      middle = this.splitRecord(
+        candidate,
+        offsetInRecord,
+        RecordSplitReason.DeleteIsolate,
+      );
     }
     if (length < middle.content.length) {
-      this.splitRecord(middle, length);
+      this.splitRecord(middle, length, RecordSplitReason.DeleteIsolate);
     }
     return middle;
   }
@@ -235,10 +243,14 @@ export class RecordSplitter {
 
     let middle = record;
     if (offsetInRecord > 0) {
-      middle = this.splitRecord(record, offsetInRecord);
+      middle = this.splitRecord(
+        record,
+        offsetInRecord,
+        RecordSplitReason.PrepareIsolate,
+      );
     }
     if (middle.content.length > 1) {
-      this.splitRecord(middle, 1);
+      this.splitRecord(middle, 1, RecordSplitReason.PrepareIsolate);
     }
     return middle;
   }
@@ -338,10 +350,18 @@ export class RecordSplitter {
 
     let middle = record;
     if (offsetInRecord > 0) {
-      middle = this.splitRecord(record, offsetInRecord);
+      middle = this.splitRecord(
+        record,
+        offsetInRecord,
+        RecordSplitReason.PrepareIsolate,
+      );
     }
     if (isolatedEventCount < middle.content.length) {
-      this.splitRecord(middle, isolatedEventCount);
+      this.splitRecord(
+        middle,
+        isolatedEventCount,
+        RecordSplitReason.PrepareIsolate,
+      );
     }
     return middle;
   }

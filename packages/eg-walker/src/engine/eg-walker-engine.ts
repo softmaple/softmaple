@@ -24,6 +24,7 @@ import {
 } from "./internals/delete-handler";
 import {
   DEFAULT_INTEGRATION_SCAN_BUDGET,
+  emptyRecordSplitByReason,
   formatPlaceholderId,
   ItemTable,
   PLACEHOLDER_AGENT,
@@ -199,8 +200,9 @@ export class EgWalkerEngine {
     originLeftIndex: this.originLeftIndex,
     deleteTargets: this.deleteTargets,
     nextPlaceholderSerial: () => this.placeholderCounter++,
-    onRecordSplit: (left, right) => {
+    onRecordSplit: (left, right, reason) => {
       this.recordSplitCount++;
+      this.recordSplitByReason[reason]++;
       if (!this.useLinearIntegrationOracle) {
         this.fugueOrder.handleRecordSplit(left, right);
       }
@@ -224,6 +226,11 @@ export class EgWalkerEngine {
   private placeholderCounter = 0;
   private integrationProbeCount = 0;
   private recordSplitCount = 0;
+  private recordSplitByReason = {
+    concurrentInsert: 0,
+    deleteIsolate: 0,
+    prepareIsolate: 0,
+  };
   private prepareToggleCount = 0;
   /**
    * Offset that continues the placeholder operation count from the figure
@@ -842,6 +849,7 @@ export class EgWalkerEngine {
         fugueStats.markerTreeOperations +
         this.segmentedPlaceholderStructuralOperationCount(),
       recordSplitCount: this.recordSplitCount,
+      recordSplitByReason: { ...this.recordSplitByReason },
       prepareToggleCount: this.prepareToggleCount,
       placeholderStructuralOperations:
         this.restoredPlaceholderStructuralOperations +
@@ -878,6 +886,7 @@ export class EgWalkerEngine {
         this.segmentedPlaceholderStructuralOperationCount(),
     );
     this.recordSplitCount = stats.recordSplitCount;
+    this.recordSplitByReason = { ...stats.recordSplitByReason };
     this.prepareToggleCount = stats.prepareToggleCount;
     this.restoredPlaceholderStructuralOperations =
       stats.placeholderStructuralOperations -
@@ -1085,6 +1094,7 @@ export class EgWalkerEngine {
     this.peakSequenceRecordCount = items.length;
     this.integrationProbeCount = 0;
     this.recordSplitCount = 0;
+    this.recordSplitByReason = emptyRecordSplitByReason();
     this.prepareToggleCount = 0;
     this.restoredPlaceholderStructuralOperations = 0;
     this.useLinearIntegrationOracle = false;
@@ -2033,6 +2043,7 @@ export class EgWalkerEngine {
     this.peakSequenceRecordCount = 0;
     this.integrationProbeCount = 0;
     this.recordSplitCount = 0;
+    this.recordSplitByReason = emptyRecordSplitByReason();
     this.prepareToggleCount = 0;
     this.restoredPlaceholderStructuralOperations = 0;
     this.useLinearIntegrationOracle =

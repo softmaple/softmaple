@@ -15,6 +15,10 @@
  *   already in the graph before the receive that triggered reconstruction.
  * - `newEventsProcessedThroughReplay`: portion of the receive that was applied
  *   through the reconstruction path rather than warm/incremental apply.
+ * - `executedReplayEventApplications` / `executedHistoricalEventReapplications`
+ *   / `executedNewEventsProcessedThroughReplay`: same split keyed by the
+ *   actual retained replay base (`replay.base`), which may advance past the
+ *   selected checkpoint. Existing checkpoint-keyed counters are unchanged.
  *
  * Derived ratios (undefined when the denominator is zero):
  *
@@ -28,6 +32,9 @@ export type ReplayWorkLedger = {
   readonly replayEventApplications: number;
   readonly historicalEventReapplications: number;
   readonly newEventsProcessedThroughReplay: number;
+  readonly executedReplayEventApplications: number;
+  readonly executedHistoricalEventReapplications: number;
+  readonly executedNewEventsProcessedThroughReplay: number;
   readonly fullReplayEpisodes: number;
   readonly partialReplayEpisodes: number;
 };
@@ -37,6 +44,9 @@ export const emptyReplayWorkLedger = (): ReplayWorkLedger => ({
   replayEventApplications: 0,
   historicalEventReapplications: 0,
   newEventsProcessedThroughReplay: 0,
+  executedReplayEventApplications: 0,
+  executedHistoricalEventReapplications: 0,
+  executedNewEventsProcessedThroughReplay: 0,
   fullReplayEpisodes: 0,
   partialReplayEpisodes: 0,
 });
@@ -71,6 +81,20 @@ export const splitReplaySuffix = (
   const historicalInSuffix = Math.max(0, suffixLength - newInSuffix);
   return { suffixLength, historicalInSuffix, newInSuffix };
 };
+
+/**
+ * Same accounting as {@link splitReplaySuffix}, but keyed by the actual
+ * retained engine / replay base rather than the selected checkpoint.
+ */
+export const splitExecutedReplaySuffix = (
+  graphEventCount: number,
+  replayBaseEventCount: number,
+  receivedEvents: number,
+): {
+  readonly suffixLength: number;
+  readonly historicalInSuffix: number;
+  readonly newInSuffix: number;
+} => splitReplaySuffix(graphEventCount, replayBaseEventCount, receivedEvents);
 
 export const replayWorkRatios = (
   ledger: ReplayWorkLedger,

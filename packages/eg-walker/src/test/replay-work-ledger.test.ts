@@ -34,6 +34,9 @@ describe("replay work ledger", () => {
       replayEventApplications: 0,
       historicalEventReapplications: 0,
       newEventsProcessedThroughReplay: 0,
+      executedReplayEventApplications: 0,
+      executedHistoricalEventReapplications: 0,
+      executedNewEventsProcessedThroughReplay: 0,
       fullReplayEpisodes: 0,
       partialReplayEpisodes: 0,
     });
@@ -107,6 +110,9 @@ describe("replay work ledger", () => {
         replayEventApplications: 10,
         historicalEventReapplications: 8,
         newEventsProcessedThroughReplay: 2,
+        executedReplayEventApplications: 4,
+        executedHistoricalEventReapplications: 2,
+        executedNewEventsProcessedThroughReplay: 2,
         fullReplayEpisodes: 1,
         partialReplayEpisodes: 0,
       }),
@@ -121,6 +127,9 @@ describe("replay work ledger", () => {
         replayEventApplications: 60,
         historicalEventReapplications: 50,
         newEventsProcessedThroughReplay: 10,
+        executedReplayEventApplications: 40,
+        executedHistoricalEventReapplications: 30,
+        executedNewEventsProcessedThroughReplay: 10,
         fullReplayEpisodes: 0,
         partialReplayEpisodes: 1,
       }),
@@ -164,6 +173,17 @@ describe("replay work ledger", () => {
     expect(stats.replayEventApplications).toBe(2);
     expect(stats.historicalEventReapplications).toBe(1);
     expect(stats.newEventsProcessedThroughReplay).toBe(1);
+    // When the retained base matches the selected checkpoint, executed-*
+    // equals the checkpoint-keyed credits.
+    expect(stats.executedReplayEventApplications).toBe(
+      stats.replayEventApplications,
+    );
+    expect(stats.executedHistoricalEventReapplications).toBe(
+      stats.historicalEventReapplications,
+    );
+    expect(stats.executedNewEventsProcessedThroughReplay).toBe(
+      stats.newEventsProcessedThroughReplay,
+    );
     expect(stats.historicalReplayAmplification).toBeCloseTo(1 / 7);
     expect(stats.replayEpisodeDiags).toEqual([]);
   });

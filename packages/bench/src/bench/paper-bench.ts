@@ -135,6 +135,9 @@ interface ApplyBenchResult {
   readonly replayEventApplications: number;
   readonly historicalEventReapplications: number;
   readonly newEventsProcessedThroughReplay: number;
+  readonly executedReplayEventApplications: number;
+  readonly executedHistoricalEventReapplications: number;
+  readonly executedNewEventsProcessedThroughReplay: number;
   readonly totalReplayRatio: number | null;
   readonly historicalReplayAmplification: number | null;
   readonly newEventReplayRatio: number | null;
@@ -607,11 +610,15 @@ const cloneEvent = (event: GraphEvent): GraphEvent => ({
 const utf8Bytes = (value: string): number =>
   new TextEncoder().encode(value).byteLength;
 
-const formatOptionalRatio = (value: number | null): string =>
-  value === null ? "n/a" : formatNumber(value);
+const formatOptionalRatio = (value: number | null | undefined): string =>
+  value == null || !Number.isFinite(value) ? "n/a" : formatNumber(value);
 
-const formatNumber = (value: number): string =>
-  Number.isInteger(value) ? String(value) : value.toFixed(2);
+const formatNumber = (value: number | null | undefined): string => {
+  if (value == null || !Number.isFinite(value)) {
+    return "n/a";
+  }
+  return Number.isInteger(value) ? String(value) : value.toFixed(2);
+};
 
 const runGc = (): void => {
   const gc = (globalThis as { gc?: () => void }).gc;
@@ -717,6 +724,9 @@ const printApplyResult = (result: ApplyBenchResult): void => {
       `replayEventApplications=${result.replayEventApplications}`,
       `historicalEventReapplications=${result.historicalEventReapplications}`,
       `newEventsProcessedThroughReplay=${result.newEventsProcessedThroughReplay}`,
+      `executedReplayEventApplications=${result.executedReplayEventApplications}`,
+      `executedHistoricalEventReapplications=${result.executedHistoricalEventReapplications}`,
+      `executedNewEventsProcessedThroughReplay=${result.executedNewEventsProcessedThroughReplay}`,
       `totalReplayRatio=${formatOptionalRatio(result.totalReplayRatio)}`,
       `historicalReplayAmplification=${formatOptionalRatio(result.historicalReplayAmplification)}`,
       `newEventReplayRatio=${formatOptionalRatio(result.newEventReplayRatio)}`,
@@ -1085,7 +1095,7 @@ const runNativeDatasetOnce = (
     engineEvents: stats.lifetimeEngineEventsProcessed,
     recordSplits: stats.lifetimeRecordSplitCount,
     prepareToggles: stats.lifetimePrepareToggleCount,
-    placeholderOperations: stats.lifetimePlaceholderStructuralOperations,
+    placeholderOperations: stats.lifetimePlaceholderStructuralOperations ?? 0,
   };
 };
 
@@ -1271,16 +1281,21 @@ const runApplyDatasetOnce = (
     replayedEvents: stats.replayedEvents,
     fullReplayEvents: stats.fullReplayEvents,
     partialReplayEvents: stats.partialReplayEvents,
-    newlyIntegratedEvents: stats.newlyIntegratedEvents,
-    replayEventApplications: stats.replayEventApplications,
-    historicalEventReapplications: stats.historicalEventReapplications,
-    newEventsProcessedThroughReplay: stats.newEventsProcessedThroughReplay,
-    totalReplayRatio: stats.totalReplayRatio,
-    historicalReplayAmplification: stats.historicalReplayAmplification,
-    newEventReplayRatio: stats.newEventReplayRatio,
-    prepareTransitions: stats.lifetimePrepareTransitions,
-    transitionApplies: stats.lifetimeTransitionApplies,
-    placeholderOperations: stats.lifetimePlaceholderStructuralOperations,
+    newlyIntegratedEvents: stats.newlyIntegratedEvents ?? 0,
+    replayEventApplications: stats.replayEventApplications ?? 0,
+    historicalEventReapplications: stats.historicalEventReapplications ?? 0,
+    newEventsProcessedThroughReplay: stats.newEventsProcessedThroughReplay ?? 0,
+    executedReplayEventApplications: stats.executedReplayEventApplications ?? 0,
+    executedHistoricalEventReapplications:
+      stats.executedHistoricalEventReapplications ?? 0,
+    executedNewEventsProcessedThroughReplay:
+      stats.executedNewEventsProcessedThroughReplay ?? 0,
+    totalReplayRatio: stats.totalReplayRatio ?? null,
+    historicalReplayAmplification: stats.historicalReplayAmplification ?? null,
+    newEventReplayRatio: stats.newEventReplayRatio ?? null,
+    prepareTransitions: stats.lifetimePrepareTransitions ?? 0,
+    transitionApplies: stats.lifetimeTransitionApplies ?? 0,
+    placeholderOperations: stats.lifetimePlaceholderStructuralOperations ?? 0,
     replayCacheEvictions: stats.replayCacheEvictions,
     replayCacheBudgetRefusals: stats.replayCacheBudgetRefusals,
     replayCacheBudgetBytes: stats.replayCacheBudgetBytes,

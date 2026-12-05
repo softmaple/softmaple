@@ -111,6 +111,7 @@ import { assertPendingCandidatesAcyclic } from "./internals/pending-causality";
 import { readRemoteLinearBatch } from "./internals/remote-linear-batch";
 import {
   replayWorkRatios,
+  splitExecutedReplaySuffix,
   splitReplaySuffix,
   type ReplayEpisodeDiag,
 } from "./internals/replay-work-ledger";
@@ -379,6 +380,9 @@ interface RemoteBatchSnapshot {
   readonly replayEventApplications: number;
   readonly historicalEventReapplications: number;
   readonly newEventsProcessedThroughReplay: number;
+  readonly executedReplayEventApplications: number;
+  readonly executedHistoricalEventReapplications: number;
+  readonly executedNewEventsProcessedThroughReplay: number;
   readonly replayEpisodeDiagCount: number;
   readonly replayCacheEvictions: number;
   readonly replayCacheBudgetRefusals: number;
@@ -484,6 +488,14 @@ export class EgWalkerReplica {
   private historicalEventReapplications = 0;
   /** Newly received events applied through a reconstruction path. */
   private newEventsProcessedThroughReplay = 0;
+  /**
+   * Checkpoint-keyed credits may over-count when `replay.base` advances past
+   * the selected checkpoint. These executed-* counters key the same split by
+   * the actual retained base instead.
+   */
+  private executedReplayEventApplications = 0;
+  private executedHistoricalEventReapplications = 0;
+  private executedNewEventsProcessedThroughReplay = 0;
   private replayCacheEvictions = 0;
   private replayCacheBudgetRefusals = 0;
   private replayCacheBaseVersion: Version | null = null;
@@ -1693,6 +1705,15 @@ export class EgWalkerReplica {
     readonly historicalEventReapplications: number;
     /** Newly received events applied through a reconstruction path. */
     readonly newEventsProcessedThroughReplay: number;
+    /**
+     * Same as {@link replayEventApplications}, keyed by the retained replay
+     * base rather than the selected checkpoint.
+     */
+    readonly executedReplayEventApplications: number;
+    /** Historical portion of {@link executedReplayEventApplications}. */
+    readonly executedHistoricalEventReapplications: number;
+    /** New-event portion of {@link executedReplayEventApplications}. */
+    readonly executedNewEventsProcessedThroughReplay: number;
     /** TotalReplayRatio, or null when no events were newly integrated. */
     readonly totalReplayRatio: number | null;
     /** HistoricalReplayAmplification, or null when the denominator is zero. */
@@ -1789,6 +1810,11 @@ export class EgWalkerReplica {
       replayEventApplications: this.replayEventApplications,
       historicalEventReapplications: this.historicalEventReapplications,
       newEventsProcessedThroughReplay: this.newEventsProcessedThroughReplay,
+      executedReplayEventApplications: this.executedReplayEventApplications,
+      executedHistoricalEventReapplications:
+        this.executedHistoricalEventReapplications,
+      executedNewEventsProcessedThroughReplay:
+        this.executedNewEventsProcessedThroughReplay,
       fullReplayEpisodes: this.fullReplayCount,
       partialReplayEpisodes: this.partialReplayCount,
     });
@@ -1807,6 +1833,11 @@ export class EgWalkerReplica {
       replayEventApplications: this.replayEventApplications,
       historicalEventReapplications: this.historicalEventReapplications,
       newEventsProcessedThroughReplay: this.newEventsProcessedThroughReplay,
+      executedReplayEventApplications: this.executedReplayEventApplications,
+      executedHistoricalEventReapplications:
+        this.executedHistoricalEventReapplications,
+      executedNewEventsProcessedThroughReplay:
+        this.executedNewEventsProcessedThroughReplay,
       totalReplayRatio: ratios.totalReplayRatio,
       historicalReplayAmplification: ratios.historicalReplayAmplification,
       newEventReplayRatio: ratios.newEventReplayRatio,
@@ -2144,6 +2175,8 @@ export class EgWalkerReplica {
    * Credit one full/partial reconstruction episode. Uses the selected
    * checkpoint cut (0 for full replay) so historical work matches
    * {@link partialReplayEvents} / {@link fullReplayEvents} boundaries.
+   * Also credits executed-* counters keyed by the retained replay base,
+   * which may be strictly after the selected checkpoint.
    */
   private creditReplayEpisode(
     kind: "full" | "partial",
@@ -2160,6 +2193,14 @@ export class EgWalkerReplica {
     this.replayEventApplications += split.suffixLength;
     this.historicalEventReapplications += split.historicalInSuffix;
     this.newEventsProcessedThroughReplay += split.newInSuffix;
+    const executed = splitExecutedReplaySuffix(
+      graphEventCount,
+      replayBaseEventCount,
+      receivedEvents,
+    );
+    this.executedReplayEventApplications += executed.suffixLength;
+    this.executedHistoricalEventReapplications += executed.historicalInSuffix;
+    this.executedNewEventsProcessedThroughReplay += executed.newInSuffix;
     if (!this.diagnoseReplayEpisodes) return;
     if (this.replayEpisodeDiags.length >= MAX_REPLAY_EPISODE_DIAGS) {
       this.replayEpisodeDiags.shift();
@@ -2191,6 +2232,11 @@ export class EgWalkerReplica {
       replayEventApplications: this.replayEventApplications,
       historicalEventReapplications: this.historicalEventReapplications,
       newEventsProcessedThroughReplay: this.newEventsProcessedThroughReplay,
+      executedReplayEventApplications: this.executedReplayEventApplications,
+      executedHistoricalEventReapplications:
+        this.executedHistoricalEventReapplications,
+      executedNewEventsProcessedThroughReplay:
+        this.executedNewEventsProcessedThroughReplay,
       replayEpisodeDiagCount: this.replayEpisodeDiags.length,
       replayCacheEvictions: this.replayCacheEvictions,
       replayCacheBudgetRefusals: this.replayCacheBudgetRefusals,
@@ -2243,6 +2289,12 @@ export class EgWalkerReplica {
     this.historicalEventReapplications = snapshot.historicalEventReapplications;
     this.newEventsProcessedThroughReplay =
       snapshot.newEventsProcessedThroughReplay;
+    this.executedReplayEventApplications =
+      snapshot.executedReplayEventApplications;
+    this.executedHistoricalEventReapplications =
+      snapshot.executedHistoricalEventReapplications;
+    this.executedNewEventsProcessedThroughReplay =
+      snapshot.executedNewEventsProcessedThroughReplay;
     if (this.replayEpisodeDiags.length > snapshot.replayEpisodeDiagCount) {
       this.replayEpisodeDiags.length = snapshot.replayEpisodeDiagCount;
     }

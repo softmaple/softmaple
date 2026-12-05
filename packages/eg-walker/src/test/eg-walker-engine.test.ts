@@ -1057,6 +1057,36 @@ describe("EgWalkerEngine fragmentation counters", () => {
     // Assert
     expect(generated.text).toBe("aybxcd");
     expect(generated.stats.recordSplitCount).toBe(2);
+    expect(generated.stats.recordSplitByReason).toEqual({
+      concurrentInsert: 2,
+      deleteIsolate: 0,
+      prepareIsolate: 0,
+    });
+  });
+
+  it("should attribute prepare-isolate splits when a transition covers only part of a typed run", () => {
+    // Arrange: alice types four characters; bob branches after alice:1, so the
+    // prepare transition that installs bob retreats only alice:2..alice:3 and
+    // must isolate that suffix from the still-prepared prefix.
+    const events: GraphEvent[] = [
+      ...typedEvents("alice", 0, "abcd"),
+      insertEvent("bob:0", ["alice:1"], 2, "x"),
+    ];
+
+    // Act
+    const generated = new EgWalkerEngine().generate(events, "", {
+      eventOrder: events,
+    });
+
+    // Assert
+    expect(generated.stats.recordSplitByReason.concurrentInsert).toBe(0);
+    expect(generated.stats.recordSplitByReason.deleteIsolate).toBe(0);
+    expect(generated.stats.recordSplitByReason.prepareIsolate).toBeGreaterThan(
+      0,
+    );
+    expect(generated.stats.recordSplitCount).toBe(
+      generated.stats.recordSplitByReason.prepareIsolate,
+    );
   });
 
   it("should count one prepare toggle per record a transition moves", () => {

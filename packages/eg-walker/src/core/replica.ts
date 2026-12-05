@@ -55,6 +55,7 @@ import {
 } from "./internals/critical-cut-confirmation";
 import {
   assertRemoteEventWellFormed,
+  assertRemoteEventStructure,
   assertDocumentIndex,
   assertCodePointBoundary,
   assertWellFormedUtf16,
@@ -69,10 +70,18 @@ import {
 import { LinearEventBatch } from "../graph/internals/packed-linear-chain";
 import {
   EgWalkerEngine,
+  OrdinaryDeleteSegmentation,
   type DeleteTargetRecord,
   type EngineRecoveryState,
   type EngineStats,
+  type GenerateOptions,
+  type OrdinaryDeleteSegmentationMode,
 } from "../engine/eg-walker-engine";
+import {
+  addSequenceOpStats,
+  emptySequenceOpStats,
+  type SequenceOpStats,
+} from "../engine/internals/sequence-op-stats";
 import type {
   CompactEngineSequenceRecords,
   EngineSequenceRecord,
@@ -100,6 +109,11 @@ import {
 } from "./internals/batch-replay-shape";
 import { assertPendingCandidatesAcyclic } from "./internals/pending-causality";
 import { readRemoteLinearBatch } from "./internals/remote-linear-batch";
+import {
+  replayWorkRatios,
+  splitReplaySuffix,
+  type ReplayEpisodeDiag,
+} from "./internals/replay-work-ledger";
 import {
   consumeDecodedNativeSnapshotGraphSource,
   consumeDecodedNativeSnapshotRuntimeState,
@@ -287,7 +301,33 @@ interface ReplicaConstructorOptions {
   readonly restoredDeleteTargets?: ReadonlyArray<DeleteTargetRecord>;
   readonly restoredEngine?: EgWalkerEngine;
   readonly restoredCheckpoints?: ReadonlyArray<CriticalCheckpointSnapshot>;
+  /**
+   * Experimental ordinary-record delete segmentation backend for engine
+   * replay. Defaults to `"off"`. See {@link GenerateOptions.ordinaryDeleteSegmentation}.
+   */
+  readonly ordinaryDeleteSegmentation?: OrdinaryDeleteSegmentationMode;
+  /**
+   * Alias for `ordinaryDeleteSegmentation: "treap"` when that field is omitted.
+   */
+  readonly experimentalSegmentedOrdinaryDeletes?: boolean;
+  /**
+   * Allow typed-run extension onto segmented ordinary records during replay.
+   */
+  readonly experimentalSegmentedTypedRunExtension?: boolean;
+  /**
+   * Enable fine-grained sequence-op attribution. Defaults to `false`.
+   * See {@link GenerateOptions.diagnoseSequenceOps}.
+   */
+  readonly diagnoseSequenceOps?: boolean;
+  /**
+   * Retain compact per-episode replay diagnostics for overlapping-suffix
+   * analysis. Defaults to `false`. Disabled during primary timing runs.
+   */
+  readonly diagnoseReplayEpisodes?: boolean;
 }
+
+/** Cap retained episode diagnostics when {@link diagnoseReplayEpisodes} is on. */
+const MAX_REPLAY_EPISODE_DIAGS = 256;
 
 /**
  * A lazily restored history being decoded and, when its text needs proof,
@@ -335,6 +375,11 @@ interface RemoteBatchSnapshot {
   readonly retiredEngineStats: EngineStats | null;
   readonly fullReplayEvents: number;
   readonly partialReplayEvents: number;
+  readonly newlyIntegratedEvents: number;
+  readonly replayEventApplications: number;
+  readonly historicalEventReapplications: number;
+  readonly newEventsProcessedThroughReplay: number;
+  readonly replayEpisodeDiagCount: number;
   readonly replayCacheEvictions: number;
   readonly replayCacheBudgetRefusals: number;
   readonly checkpoints: CriticalCheckpointStoreSnapshot;
@@ -425,6 +470,20 @@ export class EgWalkerReplica {
   private restoredEngineEventBaseline = 0;
   private fullReplayEvents = 0;
   private partialReplayEvents = 0;
+  /**
+   * Events accepted into the graph for the first time (committed work only).
+   * Independent of {@link fullReplayEvents} / {@link partialReplayEvents}.
+   */
+  private newlyIntegratedEvents = 0;
+  /**
+   * Event applications during full/partial reconstruction (suffix length per
+   * episode). Do not add to {@link newlyIntegratedEvents} as equivalent work.
+   */
+  private replayEventApplications = 0;
+  /** Previously integrated events reapplied during reconstruction. */
+  private historicalEventReapplications = 0;
+  /** Newly received events applied through a reconstruction path. */
+  private newEventsProcessedThroughReplay = 0;
   private replayCacheEvictions = 0;
   private replayCacheBudgetRefusals = 0;
   private replayCacheBaseVersion: Version | null = null;
@@ -501,6 +560,11 @@ export class EgWalkerReplica {
     this.criticalAnalyzer,
   );
   private readonly partialReplayer = new PartialReplayManager();
+  private readonly ordinaryDeleteSegmentation: OrdinaryDeleteSegmentationMode;
+  private readonly experimentalSegmentedTypedRunExtension: boolean;
+  private readonly diagnoseSequenceOps: boolean;
+  private readonly diagnoseReplayEpisodes: boolean;
+  private readonly replayEpisodeDiags: ReplayEpisodeDiag[] = [];
 
   constructor(
     private readonly replicaId: string,
@@ -517,6 +581,12 @@ export class EgWalkerReplica {
     this.documentCache = restoredDocument;
     this.initialText = initialText;
     this.deferLocalReplay = options.deferLocalReplay ?? false;
+    this.ordinaryDeleteSegmentation =
+      resolveReplicaOrdinaryDeleteSegmentation(options);
+    this.experimentalSegmentedTypedRunExtension =
+      options.experimentalSegmentedTypedRunExtension === true;
+    this.diagnoseSequenceOps = options.diagnoseSequenceOps === true;
+    this.diagnoseReplayEpisodes = options.diagnoseReplayEpisodes === true;
     this.restoredSequenceRecords = options.restoredSequenceRecords ?? null;
     this.restoredDeleteTargets = options.restoredDeleteTargets ?? null;
     this.engine = options.restoredEngine ?? null;
@@ -563,7 +633,9 @@ export class EgWalkerReplica {
       // {@link getText} output.
       this.eventGraph.validateStoredEvents(assertRemoteEventWellFormed);
       if (!options.skipReplay) {
-        this.fullReplay();
+        const prebuiltCount = this.eventGraph.getEventCount();
+        this.creditNewlyIntegrated(prebuiltCount);
+        this.fullReplay(false, prebuiltCount);
       }
     }
     if (options.restoredCheckpoints) {
@@ -1012,6 +1084,7 @@ export class EgWalkerReplica {
     }
 
     if (this.shouldDeferLocalReplay()) {
+      this.creditNewlyIntegrated(1);
       this.applyPlainDocumentOperation(validatedOperation);
       this.currentVersion = new Set([event.id]);
       this.restoredSequenceRecords = null;
@@ -1109,6 +1182,7 @@ export class EgWalkerReplica {
         columns.exactChain &&
         versionsEqual(columns.eventAt(0).parentVersion, this.currentVersion);
       graph.appendCausalColumns(columns);
+      this.creditNewlyIntegrated(columns.count);
       if (extendsCurrent) {
         this.applyLinearBatch(columns, eventCountBeforeBatch);
       } else {
@@ -1127,7 +1201,7 @@ export class EgWalkerReplica {
           this.engineStatsOverride = null;
           const checkpoint = this.criticalCheckpoints.pickFor(graph);
           if (checkpoint === null) {
-            this.fullReplay();
+            this.fullReplay(true, columns.count);
           } else {
             this.partialReplayFromCheckpoint(checkpoint, true, columns.count);
             this.maybeAdvanceCheckpoint();
@@ -1155,9 +1229,13 @@ export class EgWalkerReplica {
   /**
    * Atomically validate and accept a remote event batch.
    *
-   * Events are detached from caller-owned objects, causally ordered, and then
-   * appended through one transaction. Any integration failure rolls back the
-   * graph, document, pending queues, replay state, checkpoints, and counters.
+   * Accepted events are stored in packed graph columns (and linear-batch
+   * columns on that fast path), so caller-owned event objects, parent sets,
+   * and operation payloads are not retained after a successful apply. Batches
+   * that are not already topologically ready still allocate detached event
+   * copies while preparing; ready batches validate in place and copy fields
+   * into storage on append. Any integration failure rolls back the graph,
+   * document, pending queues, replay state, checkpoints, and counters.
    */
   applyRemoteEvents(
     events: ReadonlyArray<GraphEvent>,
@@ -1172,21 +1250,29 @@ export class EgWalkerReplica {
       }
     }
 
-    const clonedEvents = events.map(cloneRemoteEvent);
     const graph = this.ensureEventGraph();
     const remoteEvents = this.ensureRemoteEvents();
     const isTopologicallyReady =
-      clonedEvents.length > 1 &&
-      isTopologicallyReadyBatch(clonedEvents, graph, remoteEvents.pendingCount);
+      events.length > 1 &&
+      isTopologicallyReadyBatch(events, graph, remoteEvents.pendingCount);
+    if (isTopologicallyReady) {
+      for (const event of events) {
+        assertRemoteEventStructure(event);
+        assertRemoteEventWellFormed(event);
+      }
+    }
+    const clonedEvents = isTopologicallyReady
+      ? null
+      : events.map(cloneRemoteEvent);
     const prepared = isTopologicallyReady
-      ? prepareKnownNewBatch(clonedEvents)
-      : prepareRemoteBatch(clonedEvents, graph, remoteEvents);
+      ? prepareKnownNewBatch(events)
+      : prepareRemoteBatch(clonedEvents!, graph, remoteEvents);
     if (prepared.candidates.length === 0) {
       return { results: prepared.results, operations: [] };
     }
 
     const candidateEvents = isTopologicallyReady
-      ? clonedEvents
+      ? events
       : prepared.candidates.map(({ event }) => event);
     if (
       prepared.candidates.length > 1 &&
@@ -1290,12 +1376,13 @@ export class EgWalkerReplica {
           operations?.push(operation);
         }
       }
+      this.creditNewlyIntegrated(prepared.candidates.length);
 
       if (!this.tryApplyWarmBatch(events, graph)) {
         this.engineStatsOverride = null;
         const checkpoint = this.criticalCheckpoints.pickFor(graph);
         if (checkpoint === null) {
-          this.fullReplay();
+          this.fullReplay(true, events.length);
         } else {
           this.partialReplayFromCheckpoint(checkpoint, true, events.length);
           this.maybeAdvanceCheckpoint();
@@ -1324,7 +1411,9 @@ export class EgWalkerReplica {
    * (see {@link isAtConfirmedCriticalCut}). A chain of more than
    * {@link MAX_LIVE_RECEIVE_EVENTS} events still drops it: integrating a
    * long chain into a large engine costs more than the partial replay a
-   * later concurrent event may need.
+   * later concurrent event may need (Phase 8 Exp A measured this tradeoff
+   * on A1: keeping warm-sized chains cut historical amplification but
+   * inflated peak records and apply latency).
    */
   private keepsReplayCacheThroughChain(eventCount: number): boolean {
     return this.engine !== null && eventCount <= MAX_LIVE_RECEIVE_EVENTS;
@@ -1418,6 +1507,7 @@ export class EgWalkerReplica {
         this.maybeAdvanceCheckpoint();
       }
     }
+    this.creditNewlyIntegrated(prepared.candidates.length);
     const last = prepared.candidates[prepared.candidates.length - 1];
     if (last !== undefined) {
       this.currentVersion = new Set([last.event.id]);
@@ -1469,6 +1559,7 @@ export class EgWalkerReplica {
     }
 
     try {
+      this.creditNewlyIntegrated(batch.count);
       this.applyLinearBatch(batch, eventCountBeforeBatch);
       transaction.commit();
     } catch {
@@ -1587,6 +1678,29 @@ export class EgWalkerReplica {
     readonly fullReplayEvents: number;
     /** Entire suffix replayed after the selected checkpoint, including chains. */
     readonly partialReplayEvents: number;
+    /**
+     * Events accepted into the graph for the first time. Independent of
+     * `fullReplayEvents` / `partialReplayEvents` and of engine
+     * `lifetimeTransitionApplies`.
+     */
+    readonly newlyIntegratedEvents: number;
+    /**
+     * Event applications during full/partial reconstruction (suffix length
+     * credited once per episode). Not additive with newly integrated counts.
+     */
+    readonly replayEventApplications: number;
+    /** Previously integrated events reapplied during reconstruction. */
+    readonly historicalEventReapplications: number;
+    /** Newly received events applied through a reconstruction path. */
+    readonly newEventsProcessedThroughReplay: number;
+    /** TotalReplayRatio, or null when no events were newly integrated. */
+    readonly totalReplayRatio: number | null;
+    /** HistoricalReplayAmplification, or null when the denominator is zero. */
+    readonly historicalReplayAmplification: number | null;
+    /** New-event replay ratio, or null when the denominator is zero. */
+    readonly newEventReplayRatio: number | null;
+    /** Compact episode diagnostics when `diagnoseReplayEpisodes` is enabled. */
+    readonly replayEpisodeDiags: ReadonlyArray<ReplayEpisodeDiag>;
     /** Retained engines released by policy or a direct linear apply. */
     readonly replayCacheEvictions: number;
     /** Retention checks/evictions refused by the byte budget. */
@@ -1603,8 +1717,30 @@ export class EgWalkerReplica {
     readonly lifetimeFugueRebuilds: number;
     readonly lifetimeEngineEventsProcessed: number;
     readonly lifetimeRecordSplitCount: number;
+    readonly lifetimeRecordSplitByReason: {
+      readonly concurrentInsert: number;
+      readonly deleteIsolate: number;
+      readonly prepareIsolate: number;
+    };
     readonly lifetimePrepareToggleCount: number;
     readonly lifetimePlaceholderStructuralOperations: number;
+    /**
+     * Engine events that skipped retreat/advance because their parents already
+     * matched the prepare view (Section 3.4 internal-document fast path),
+     * including events absorbed into typed-run extensions.
+     */
+    readonly lifetimeNonConflictingApplies: number;
+    /**
+     * Engine events that paid a prepare-view transition before applying.
+     * Distinct from {@link fullReplays}, which counts whole-graph cold
+     * replays at the replica layer.
+     */
+    readonly lifetimeTransitionApplies: number;
+    /**
+     * Prepare-view transitions (calls to retreat/advance), not the number of
+     * events toggled inside those transitions.
+     */
+    readonly lifetimePrepareTransitions: number;
     readonly fullReplays: number;
     readonly partialReplays: number;
     readonly incrementalApplies: number;
@@ -1627,9 +1763,19 @@ export class EgWalkerReplica {
     readonly fugueRotations: number;
     readonly fugueRebuilds: number;
     readonly sequenceTreeOperations: number;
+    /**
+     * Lifetime fine-grained document-sequence counters across retired and
+     * live engines. See {@link EngineStats.sequenceOpStats}.
+     */
+    readonly lifetimeSequenceOpStats: SequenceOpStats;
     /** Events the replay engines replayed: the nonlinear part of a cold replay. */
     readonly engineEventsProcessed: number;
     readonly recordSplitCount: number;
+    readonly recordSplitByReason: {
+      readonly concurrentInsert: number;
+      readonly deleteIsolate: number;
+      readonly prepareIsolate: number;
+    };
     readonly prepareToggleCount: number;
     readonly placeholderStructuralOperations: number;
   } {
@@ -1638,6 +1784,14 @@ export class EgWalkerReplica {
     const lifetimeStats = liveEngineStats
       ? mergeEngineStats(this.retiredEngineStats, liveEngineStats)
       : this.retiredEngineStats;
+    const ratios = replayWorkRatios({
+      newlyIntegratedEvents: this.newlyIntegratedEvents,
+      replayEventApplications: this.replayEventApplications,
+      historicalEventReapplications: this.historicalEventReapplications,
+      newEventsProcessedThroughReplay: this.newEventsProcessedThroughReplay,
+      fullReplayEpisodes: this.fullReplayCount,
+      partialReplayEpisodes: this.partialReplayCount,
+    });
     return {
       snapshotValidationReplays: this.snapshotValidationStats.replays,
       snapshotValidationEvents: this.snapshotValidationStats.events,
@@ -1649,6 +1803,16 @@ export class EgWalkerReplica {
         this.snapshotValidationStats.events,
       fullReplayEvents: this.fullReplayEvents,
       partialReplayEvents: this.partialReplayEvents,
+      newlyIntegratedEvents: this.newlyIntegratedEvents,
+      replayEventApplications: this.replayEventApplications,
+      historicalEventReapplications: this.historicalEventReapplications,
+      newEventsProcessedThroughReplay: this.newEventsProcessedThroughReplay,
+      totalReplayRatio: ratios.totalReplayRatio,
+      historicalReplayAmplification: ratios.historicalReplayAmplification,
+      newEventReplayRatio: ratios.newEventReplayRatio,
+      replayEpisodeDiags: this.diagnoseReplayEpisodes
+        ? this.replayEpisodeDiags.slice()
+        : [],
       replayCacheEvictions: this.replayCacheEvictions,
       replayCacheBudgetRefusals: this.replayCacheBudgetRefusals,
       replayCacheBudgetBytes: this.replayCacheBudgetBytes,
@@ -1657,6 +1821,8 @@ export class EgWalkerReplica {
       lifetimeAdvances: lifetimeStats?.advanceCount ?? 0,
       lifetimeSequenceTreeOperations:
         lifetimeStats?.sequenceTreeOperations ?? 0,
+      lifetimeSequenceOpStats:
+        lifetimeStats?.sequenceOpStats ?? emptySequenceOpStats(),
       lifetimeIntegrationProbeCount: lifetimeStats?.integrationProbeCount ?? 0,
       lifetimeFugueComparisons: lifetimeStats?.fugueComparisons ?? 0,
       lifetimeFugueMarkerOperations: lifetimeStats?.fugueMarkerOperations ?? 0,
@@ -1666,9 +1832,17 @@ export class EgWalkerReplica {
         (lifetimeStats?.eventsProcessed ?? 0) -
         this.restoredEngineEventBaseline,
       lifetimeRecordSplitCount: lifetimeStats?.recordSplitCount ?? 0,
+      lifetimeRecordSplitByReason: lifetimeStats?.recordSplitByReason ?? {
+        concurrentInsert: 0,
+        deleteIsolate: 0,
+        prepareIsolate: 0,
+      },
       lifetimePrepareToggleCount: lifetimeStats?.prepareToggleCount ?? 0,
       lifetimePlaceholderStructuralOperations:
         lifetimeStats?.placeholderStructuralOperations ?? 0,
+      lifetimeNonConflictingApplies: lifetimeStats?.nonConflictingRunCount ?? 0,
+      lifetimeTransitionApplies: lifetimeStats?.fullReplayCount ?? 0,
+      lifetimePrepareTransitions: lifetimeStats?.prepareTransitionCount ?? 0,
       fullReplays: this.fullReplayCount,
       partialReplays: this.partialReplayCount,
       incrementalApplies: this.incrementalApplyCount,
@@ -1700,9 +1874,23 @@ export class EgWalkerReplica {
       sequenceTreeOperations: engineStats?.sequenceTreeOperations ?? 0,
       engineEventsProcessed: engineStats?.eventsProcessed ?? 0,
       recordSplitCount: engineStats?.recordSplitCount ?? 0,
+      recordSplitByReason: engineStats?.recordSplitByReason ?? {
+        concurrentInsert: 0,
+        deleteIsolate: 0,
+        prepareIsolate: 0,
+      },
       prepareToggleCount: engineStats?.prepareToggleCount ?? 0,
       placeholderStructuralOperations:
         engineStats?.placeholderStructuralOperations ?? 0,
+    };
+  }
+
+  private engineGenerateOptions(): GenerateOptions {
+    return {
+      ordinaryDeleteSegmentation: this.ordinaryDeleteSegmentation,
+      experimentalSegmentedTypedRunExtension:
+        this.experimentalSegmentedTypedRunExtension,
+      diagnoseSequenceOps: this.diagnoseSequenceOps,
     };
   }
 
@@ -1947,6 +2135,48 @@ export class EgWalkerReplica {
     });
   }
 
+  private creditNewlyIntegrated(count: number): void {
+    if (count <= 0) return;
+    this.newlyIntegratedEvents += count;
+  }
+
+  /**
+   * Credit one full/partial reconstruction episode. Uses the selected
+   * checkpoint cut (0 for full replay) so historical work matches
+   * {@link partialReplayEvents} / {@link fullReplayEvents} boundaries.
+   */
+  private creditReplayEpisode(
+    kind: "full" | "partial",
+    graphEventCount: number,
+    checkpointEventCount: number,
+    receivedEvents: number,
+    replayBaseEventCount: number,
+  ): void {
+    const split = splitReplaySuffix(
+      graphEventCount,
+      checkpointEventCount,
+      receivedEvents,
+    );
+    this.replayEventApplications += split.suffixLength;
+    this.historicalEventReapplications += split.historicalInSuffix;
+    this.newEventsProcessedThroughReplay += split.newInSuffix;
+    if (!this.diagnoseReplayEpisodes) return;
+    if (this.replayEpisodeDiags.length >= MAX_REPLAY_EPISODE_DIAGS) {
+      this.replayEpisodeDiags.shift();
+    }
+    this.replayEpisodeDiags.push({
+      kind,
+      batchReceivedEvents: receivedEvents,
+      graphEventCount,
+      checkpointEventCount,
+      replayBaseEventCount,
+      suffixLength: split.suffixLength,
+      historicalInSuffix: split.historicalInSuffix,
+      newInSuffix: split.newInSuffix,
+      engineReconstructed: true,
+    });
+  }
+
   private captureRemoteBatchSnapshot(): RemoteBatchSnapshot {
     return {
       documentBuffer: this.documentBuffer,
@@ -1957,6 +2187,11 @@ export class EgWalkerReplica {
       retiredEngineStats: this.retiredEngineStats,
       fullReplayEvents: this.fullReplayEvents,
       partialReplayEvents: this.partialReplayEvents,
+      newlyIntegratedEvents: this.newlyIntegratedEvents,
+      replayEventApplications: this.replayEventApplications,
+      historicalEventReapplications: this.historicalEventReapplications,
+      newEventsProcessedThroughReplay: this.newEventsProcessedThroughReplay,
+      replayEpisodeDiagCount: this.replayEpisodeDiags.length,
       replayCacheEvictions: this.replayCacheEvictions,
       replayCacheBudgetRefusals: this.replayCacheBudgetRefusals,
       checkpoints: this.criticalCheckpoints.snapshotForTransaction(),
@@ -2003,6 +2238,14 @@ export class EgWalkerReplica {
     this.retiredEngineStats = snapshot.retiredEngineStats;
     this.fullReplayEvents = snapshot.fullReplayEvents;
     this.partialReplayEvents = snapshot.partialReplayEvents;
+    this.newlyIntegratedEvents = snapshot.newlyIntegratedEvents;
+    this.replayEventApplications = snapshot.replayEventApplications;
+    this.historicalEventReapplications = snapshot.historicalEventReapplications;
+    this.newEventsProcessedThroughReplay =
+      snapshot.newEventsProcessedThroughReplay;
+    if (this.replayEpisodeDiags.length > snapshot.replayEpisodeDiagCount) {
+      this.replayEpisodeDiags.length = snapshot.replayEpisodeDiagCount;
+    }
     this.replayCacheEvictions = snapshot.replayCacheEvictions;
     this.replayCacheBudgetRefusals = snapshot.replayCacheBudgetRefusals;
     this.replayCacheBaseVersion =
@@ -2039,7 +2282,10 @@ export class EgWalkerReplica {
         graph,
         anchor.checkpoint,
         this.currentVersion,
-        { collectTransformedOperations: false },
+        {
+          ...this.engineGenerateOptions(),
+          collectTransformedOperations: false,
+        },
       ).engine;
     } else {
       restoredEngine = EgWalkerEngine.fromRecoveryState(anchor.state, graph);
@@ -2207,8 +2453,9 @@ export class EgWalkerReplica {
     return replica;
   }
 
-  private fullReplay(): void {
-    runSteps(this.fullReplaySteps(UNCHUNKED_REPLAY));
+  private fullReplay(receivesBatch = false, receivedEvents = 0): void {
+    runSteps(this.fullReplaySteps(UNCHUNKED_REPLAY, receivedEvents));
+    void receivesBatch;
   }
 
   /**
@@ -2217,7 +2464,10 @@ export class EgWalkerReplica {
    * one bounded unit of work: a chunk of `chunking` events, a section, or the
    * planning pass. The steps leave the same state whatever the chunk sizes.
    */
-  private *fullReplaySteps(chunking: ReplayChunking): Steps<void> {
+  private *fullReplaySteps(
+    chunking: ReplayChunking,
+    receivedEvents = 0,
+  ): Steps<void> {
     const graph = this.ensureEventGraph();
     // A rebuild from scratch is exactly the cost a released cache was supposed
     // to avoid. Widen the budget before this replay picks its retention so the
@@ -2225,7 +2475,7 @@ export class EgWalkerReplica {
     this.growReplayCacheBudgetAfterThrash();
     this.captureEngineStatsBeforeSwap();
     if (graph.isExactLinearHistory()) {
-      yield* this.fullReplayLinearGraphSteps(graph, chunking);
+      yield* this.fullReplayLinearGraphSteps(graph, chunking, receivedEvents);
       return;
     }
     // Every nonlinear graph has a packed planning view: events added through
@@ -2238,7 +2488,12 @@ export class EgWalkerReplica {
       throw new Error("A nonlinear event graph has no packed replay plan");
     }
     yield;
-    yield* this.fullReplayPackedGraphSteps(graph, packedPlan, chunking);
+    yield* this.fullReplayPackedGraphSteps(
+      graph,
+      packedPlan,
+      chunking,
+      receivedEvents,
+    );
   }
 
   /**
@@ -2254,6 +2509,7 @@ export class EgWalkerReplica {
     graph: EventGraph,
     plan: PackedCriticalReplayPlan,
     chunking: ReplayChunking,
+    receivedEvents = 0,
   ): Steps<void> {
     let replayedEventCount = 0;
     let aggregateStats: EngineStats | null = null;
@@ -2354,6 +2610,7 @@ export class EgWalkerReplica {
           sectionEnd,
         );
         const engine = new EgWalkerEngine();
+        const engineOptions = this.engineGenerateOptions();
         const generated = Number.isFinite(chunking.engineEvents)
           ? yield* engine.generatePackedSectionRangeSteps(
               plan,
@@ -2363,6 +2620,7 @@ export class EgWalkerReplica {
               baseVersion,
               this.documentBuffer,
               chunking.engineEvents,
+              engineOptions,
             )
           : engine.generatePackedSectionRange(
               plan,
@@ -2371,6 +2629,7 @@ export class EgWalkerReplica {
               graph,
               baseVersion,
               this.documentBuffer,
+              engineOptions,
             );
         this.documentBuffer = generated.textBuffer;
         this.documentCache = null;
@@ -2450,9 +2709,17 @@ export class EgWalkerReplica {
     }
     this.restoredSequenceRecords = null;
     this.restoredDeleteTargets = null;
-    this.fullReplayEvents += graph.getEventCount();
+    const graphEventCount = graph.getEventCount();
+    this.fullReplayEvents += graphEventCount;
     this.fullReplayCount++;
     this.lastReplaySource = REPLAY_SOURCE.FULL;
+    this.creditReplayEpisode(
+      "full",
+      graphEventCount,
+      0,
+      receivedEvents,
+      retainedBaseCheckpoint?.eventCount ?? 0,
+    );
     this.refreshReplayCacheMetrics();
     graph.releaseTraversalCaches();
   }
@@ -2468,6 +2735,7 @@ export class EgWalkerReplica {
   private *fullReplayLinearGraphSteps(
     graph: EventGraph,
     chunking: ReplayChunking,
+    receivedEvents = 0,
   ): Steps<void> {
     const eventCount = graph.getEventCount();
     const checkpointStart = Math.max(0, eventCount - MAX_RETAINED_CHECKPOINTS);
@@ -2557,9 +2825,10 @@ export class EgWalkerReplica {
     this.replayCacheEvents = 0;
     this.restoredSequenceRecords = null;
     this.restoredDeleteTargets = null;
-    this.fullReplayEvents += graph.getEventCount();
+    this.fullReplayEvents += eventCount;
     this.fullReplayCount++;
     this.lastReplaySource = REPLAY_SOURCE.FULL;
+    this.creditReplayEpisode("full", eventCount, 0, receivedEvents, 0);
     this.refreshReplayCacheMetrics();
 
     graph.releaseTraversalCaches();
@@ -2846,6 +3115,7 @@ export class EgWalkerReplica {
       const engine = new EgWalkerEngine();
       const eventOrder = graph.getBranchPreservingTopologicalOrder();
       const generated = engine.generate(eventOrder, this.initialText, {
+        ...this.engineGenerateOptions(),
         eventGraph: graph,
         eventOrder,
       });
@@ -2920,6 +3190,7 @@ export class EgWalkerReplica {
     // current cache after the live replay engine is evicted.
     this.restoredSequenceRecords = null;
     this.restoredDeleteTargets = null;
+    this.creditNewlyIntegrated(1);
 
     // Paper fast path: a causal extension is already expressed in indexes of
     // the current plain document, so no CRDT replay state is needed at all.
@@ -2960,9 +3231,9 @@ export class EgWalkerReplica {
 
     const checkpoint = this.criticalCheckpoints.pickFor(graph);
     if (checkpoint) {
-      this.partialReplayFromCheckpoint(checkpoint);
+      this.partialReplayFromCheckpoint(checkpoint, false, 1);
     } else {
-      this.fullReplay();
+      this.fullReplay(false, 1);
     }
     this.maybeAdvanceCheckpoint();
     return { operation: null, exact: false };
@@ -3319,9 +3590,17 @@ export class EgWalkerReplica {
     this.currentVersion = frontier;
     this.restoredSequenceRecords = null;
     this.restoredDeleteTargets = null;
-    this.partialReplayEvents += graph.getEventCount() - checkpoint.eventCount;
+    const graphEventCount = graph.getEventCount();
+    this.partialReplayEvents += graphEventCount - checkpoint.eventCount;
     this.partialReplayCount++;
     this.lastReplaySource = REPLAY_SOURCE.PARTIAL;
+    this.creditReplayEpisode(
+      "partial",
+      graphEventCount,
+      checkpoint.eventCount,
+      receivedEvents,
+      replay.base.eventCount,
+    );
     this.refreshReplayCacheMetrics();
     this.growReplayCacheBudgetToKeepRebuild(rebuildsRefusedCache);
     this.evictReplayCacheIfNeeded(
@@ -3391,6 +3670,7 @@ export class EgWalkerReplica {
         graph,
         version,
         document,
+        this.engineGenerateOptions(),
       );
       document = generated.textBuffer;
       this.retiredEngineStats = mergeEngineStats(
@@ -3420,6 +3700,7 @@ export class EgWalkerReplica {
       graph,
       version,
       document,
+      this.engineGenerateOptions(),
     );
     engine.preparePackedRetention(plan, engineSection, plan.sectionCount);
     return {
@@ -3487,6 +3768,7 @@ export class EgWalkerReplica {
         sections[groupEnd - 1]!.end,
       );
       const generated = new EgWalkerEngine().generate(events, "", {
+        ...this.engineGenerateOptions(),
         initialVersion: section.baseFrontier,
         initialTextBuffer: document,
         eventGraph: graph,
@@ -3522,7 +3804,10 @@ export class EgWalkerReplica {
       graph,
       base,
       graph.getRankedReplayEventsInRange(engineStart, graph.getEventCount()),
-      { collectTransformedOperations: false },
+      {
+        ...this.engineGenerateOptions(),
+        collectTransformedOperations: false,
+      },
     );
     return {
       engine: result.engine,
@@ -4057,6 +4342,8 @@ const mergeEngineStats = (
   return {
     retreatCount: aggregate.retreatCount + next.retreatCount,
     advanceCount: aggregate.advanceCount + next.advanceCount,
+    prepareTransitionCount:
+      aggregate.prepareTransitionCount + next.prepareTransitionCount,
     eventsProcessed: aggregate.eventsProcessed + next.eventsProcessed,
     nonConflictingRunCount:
       aggregate.nonConflictingRunCount + next.nonConflictingRunCount,
@@ -4075,7 +4362,22 @@ const mergeEngineStats = (
     fugueRebuilds: aggregate.fugueRebuilds + next.fugueRebuilds,
     sequenceTreeOperations:
       aggregate.sequenceTreeOperations + next.sequenceTreeOperations,
+    sequenceOpStats: addSequenceOpStats(
+      aggregate.sequenceOpStats,
+      next.sequenceOpStats,
+    ),
     recordSplitCount: aggregate.recordSplitCount + next.recordSplitCount,
+    recordSplitByReason: {
+      concurrentInsert:
+        aggregate.recordSplitByReason.concurrentInsert +
+        next.recordSplitByReason.concurrentInsert,
+      deleteIsolate:
+        aggregate.recordSplitByReason.deleteIsolate +
+        next.recordSplitByReason.deleteIsolate,
+      prepareIsolate:
+        aggregate.recordSplitByReason.prepareIsolate +
+        next.recordSplitByReason.prepareIsolate,
+    },
     prepareToggleCount: aggregate.prepareToggleCount + next.prepareToggleCount,
     placeholderStructuralOperations:
       aggregate.placeholderStructuralOperations +
@@ -4087,6 +4389,17 @@ const withLiveSequenceRecordCount = (
   stats: EngineStats,
   sequenceRecordCount: number,
 ): EngineStats => ({ ...stats, sequenceRecordCount });
+
+const resolveReplicaOrdinaryDeleteSegmentation = (
+  options: ReplicaConstructorOptions,
+): OrdinaryDeleteSegmentationMode => {
+  if (options.ordinaryDeleteSegmentation !== undefined) {
+    return options.ordinaryDeleteSegmentation;
+  }
+  return options.experimentalSegmentedOrdinaryDeletes === true
+    ? OrdinaryDeleteSegmentation.Treap
+    : OrdinaryDeleteSegmentation.Off;
+};
 
 /** Scheduling hooks a host may provide; all optional. */
 interface HostScheduling {

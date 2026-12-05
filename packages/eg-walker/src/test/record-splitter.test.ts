@@ -243,6 +243,7 @@ const ITEM_FIELDS = [
   "prepareState",
   "run",
   "placeholder",
+  "segmented",
   "external",
   "sequenceLeaf",
   "runNode",

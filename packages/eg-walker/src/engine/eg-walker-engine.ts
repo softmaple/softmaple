@@ -23,8 +23,8 @@ import {
   type DeleteHandlerDeps,
 } from "./internals/delete-handler";
 import {
-  CUSTOM_EVENT_AGENT,
   DEFAULT_INTEGRATION_SCAN_BUDGET,
+  emptyRecordSplitByReason,
   formatPlaceholderId,
   ItemTable,
   PLACEHOLDER_AGENT,
@@ -37,6 +37,9 @@ import {
   type IncrementalApplyResult,
   type IntegrationScanBudget,
   type ItemKey,
+  OrdinaryDeleteSegmentation,
+  type OrdinaryDeleteSegmentation as OrdinaryDeleteSegmentationMode,
+  visibilitySliceOf,
 } from "./internals/engine-types";
 import { EngineEventSet } from "./internals/engine-event-set";
 import { EventItemIndex } from "./internals/event-item-index";
@@ -56,7 +59,12 @@ import {
   RopeRecordContent,
 } from "./internals/record-content";
 import { RecordSplitter } from "./internals/record-splitter";
-import { SegmentedPlaceholderState } from "./internals/segmented-placeholder";
+import { CompactOrdinaryVisibilityState } from "./internals/compact-ordinary-visibility";
+import { emptySequenceOpStats } from "./internals/sequence-op-stats";
+import {
+  SegmentedPlaceholderState,
+  type VisibilityStateBackend,
+} from "./internals/segmented-placeholder";
 import {
   ItemIdCodec,
   recordsFromCompactRecords,
@@ -71,7 +79,9 @@ export type {
   GeneratedDocument,
   GenerateOptions,
   IncrementalApplyResult,
+  OrdinaryDeleteSegmentation as OrdinaryDeleteSegmentationMode,
 } from "./internals/engine-types";
+export { OrdinaryDeleteSegmentation } from "./internals/engine-types";
 export {
   recordsFromCompactDeleteTargets,
   type CompactDeleteTargetRecords,
@@ -97,7 +107,26 @@ export interface EngineRecoveryState {
   readonly eventOrder: ReadonlyArray<EventId>;
   readonly eventIndexesComplete: boolean;
   readonly stats: EngineStats;
+  /**
+   * In-memory experimental settings at capture time. Flat export already
+   * materializes segment boundaries; these flags only affect later applies
+   * on the recovered engine. Not part of the native snapshot format.
+   */
+  readonly ordinaryDeleteSegmentation?: OrdinaryDeleteSegmentationMode;
+  readonly experimentalSegmentedTypedRunExtension?: boolean;
+  readonly diagnoseSequenceOps?: boolean;
 }
+
+/** Settings packed section replay honors (always disables transform collection). */
+export type PackedReplayOptions = Pick<
+  GenerateOptions,
+  | "ordinaryDeleteSegmentation"
+  | "experimentalSegmentedOrdinaryDeletes"
+  | "experimentalSegmentedTypedRunExtension"
+  | "diagnoseSequenceOps"
+  | "integrationScanBudget"
+  | "integrationMode"
+>;
 
 // For a checkpoint-seeded replay, one or two eager persistent-rope splices
 // retain more structure than rebuilding the result from sequence records.
@@ -166,26 +195,44 @@ export class EgWalkerEngine {
   private readonly originLeftIndex = new OriginLeftIndex();
   private readonly deleteTargets = new DeleteTargetIndex();
   private readonly segmentedPlaceholders = new Set<
-    SegmentedPlaceholderState<AugmentedCRDTItem>
+    VisibilityStateBackend<AugmentedCRDTItem>
   >();
   private readonly sequence = new IndexedSequence<AugmentedCRDTItem>(
-    (item) =>
-      item.placeholder?.prepareLength ??
-      (item.prepareState === 1 ? item.content.length : 0),
-    (item) =>
-      item.placeholder?.effectLength ??
-      (item.everDeleted ? 0 : item.content.length),
+    (item) => {
+      const visibility = visibilitySliceOf(item);
+      if (visibility === undefined) {
+        return item.prepareState === 1 ? item.content.length : 0;
+      }
+      // Checkpoint placeholders have no insert event to retreat; ordinary
+      // segmented records keep insert-level prepare on the scalar and delete
+      // cover in the visibility tree.
+      if (item.placeholder !== undefined) {
+        return visibility.prepareLength;
+      }
+      return item.prepareState === 1 ? visibility.prepareLength : 0;
+    },
+    (item) => {
+      const visibility = visibilitySliceOf(item);
+      return (
+        visibility?.effectLength ?? (item.everDeleted ? 0 : item.content.length)
+      );
+    },
     [],
     (item) =>
-      item.placeholder === undefined ? (item.prepareState === 0 ? 0 : 1) : 1,
+      visibilitySliceOf(item) === undefined
+        ? item.prepareState === 0
+          ? 0
+          : 1
+        : item.placeholder !== undefined || item.prepareState !== 0
+          ? 1
+          : 0,
     true,
-    (item, visibleOffset, kind) =>
-      kind === "prepare" && item.placeholder !== undefined
-        ? item.placeholder.state.contentOffsetAtPrepareRank(
-            item.placeholder,
-            visibleOffset,
-          )
-        : visibleOffset,
+    (item, visibleOffset, kind) => {
+      const visibility = visibilitySliceOf(item);
+      return kind === "prepare" && visibility !== undefined
+        ? visibility.state.contentOffsetAtPrepareRank(visibility, visibleOffset)
+        : visibleOffset;
+    },
   );
   private readonly fugueOrder = new FugueOrderIndex(
     this.sequence,
@@ -200,8 +247,9 @@ export class EgWalkerEngine {
     originLeftIndex: this.originLeftIndex,
     deleteTargets: this.deleteTargets,
     nextPlaceholderSerial: () => this.placeholderCounter++,
-    onRecordSplit: (left, right) => {
+    onRecordSplit: (left, right, reason) => {
       this.recordSplitCount++;
+      this.recordSplitByReason[reason]++;
       if (!this.useLinearIntegrationOracle) {
         this.fugueOrder.handleRecordSplit(left, right);
       }
@@ -218,12 +266,18 @@ export class EgWalkerEngine {
   private textEditor: TransientUtf16RopeEditor | null = null;
   private retreatCount = 0;
   private advanceCount = 0;
+  private prepareTransitionCount = 0;
   private nonConflictingRunCount = 0;
   private fullReplayCount = 0;
   private peakSequenceRecordCount = 0;
   private placeholderCounter = 0;
   private integrationProbeCount = 0;
   private recordSplitCount = 0;
+  private recordSplitByReason = {
+    concurrentInsert: 0,
+    deleteIsolate: 0,
+    prepareIsolate: 0,
+  };
   private prepareToggleCount = 0;
   /**
    * Offset that continues the placeholder operation count from the figure
@@ -237,6 +291,9 @@ export class EgWalkerEngine {
   private integrationScanProbes = 0;
   private prepareViewMayContainSurrogatePairs = false;
   private deferTextMaterialization = false;
+  private ordinaryDeleteSegmentation: OrdinaryDeleteSegmentationMode =
+    OrdinaryDeleteSegmentation.Off;
+  private experimentalSegmentedTypedRunExtension = false;
   private packedReplayPlan: PackedCriticalReplayPlan | null = null;
   private objectInsertTail: AugmentedCRDTItem | null = null;
   private objectInsertNextPrepareIndex = -1;
@@ -248,7 +305,7 @@ export class EgWalkerEngine {
    * A placeholder prepare adjustment collected over delete targets with
    * adjacent ranges; see {@link collectPlaceholderPrepareRange}.
    */
-  private pendingPlaceholderState: SegmentedPlaceholderState<AugmentedCRDTItem> | null =
+  private pendingPlaceholderState: VisibilityStateBackend<AugmentedCRDTItem> | null =
     null;
   private pendingPlaceholderStart = 0;
   private pendingPlaceholderEnd = 0;
@@ -330,6 +387,7 @@ export class EgWalkerEngine {
     graph: EventGraph,
     initialVersion: ReadonlySet<EventId>,
     initialTextBuffer: PersistentUtf16Rope,
+    options: PackedReplayOptions = {},
   ): GeneratedDocument {
     return runSteps(
       this.generatePackedSectionRangeSteps(
@@ -340,6 +398,7 @@ export class EgWalkerEngine {
         initialVersion,
         initialTextBuffer,
         Number.POSITIVE_INFINITY,
+        options,
       ),
     );
   }
@@ -361,6 +420,7 @@ export class EgWalkerEngine {
     initialVersion: ReadonlySet<EventId>,
     initialTextBuffer: PersistentUtf16Rope,
     chunkEvents: number,
+    options: PackedReplayOptions = {},
   ): Steps<GeneratedDocument> {
     if (!(chunkEvents >= 1)) {
       throw new RangeError(
@@ -371,6 +431,7 @@ export class EgWalkerEngine {
     const endOrderIndex = plan.sectionEndAt(endSectionIndex - 1);
     const eventCount = endOrderIndex - startOrderIndex;
     this.resetState("", {
+      ...options,
       initialVersion,
       initialTextBuffer,
       eventGraph: graph,
@@ -536,6 +597,13 @@ export class EgWalkerEngine {
     graph: EventGraph,
   ): EgWalkerEngine {
     const engine = new EgWalkerEngine();
+    engine.ordinaryDeleteSegmentation =
+      state.ordinaryDeleteSegmentation ?? OrdinaryDeleteSegmentation.Off;
+    engine.experimentalSegmentedTypedRunExtension =
+      state.experimentalSegmentedTypedRunExtension === true;
+    if (state.diagnoseSequenceOps === true) {
+      engine.sequence.enableSequenceOpProfiling();
+    }
     engine.restoreSnapshotState({
       graph,
       currentVersion: state.currentVersion,
@@ -595,8 +663,11 @@ export class EgWalkerEngine {
    * document, so a smaller batch edits the rope directly, as single events
    * do. `firstLocalVersion`, when given, is the local version of
    * `events[0]`: the batch occupies consecutive local versions, as the events
-   * the caller just appended do, so no ID is looked up. Should a batch throw,
-   * the engine is left mid-transition, as before, and the caller rebuilds it.
+   * the caller just appended do, so no ID is looked up. Consecutive sole-parent
+   * scalar inserts are absorbed by {@link extendObjectInsertRun} into one
+   * typed-run mutation, as cold replay does when transformed operations are
+   * not collected. Should a batch throw, the engine is left mid-transition, as
+   * before, and the caller rebuilds it.
    */
   applyEventBatch(
     events: ReadonlyArray<Pick<GraphEvent, "id" | "operation">>,
@@ -607,7 +678,7 @@ export class EgWalkerEngine {
     if (firstLocalVersion !== undefined) {
       this.assertBatchLocalVersions(events, firstLocalVersion);
     }
-    // A single-event apply leaves no insert tail to continue.
+    // Clear any stale insert tail from a prior batch; this batch rebuilds it.
     this.objectInsertTail = null;
     this.objectInsertNextPrepareIndex = -1;
     const editor =
@@ -616,14 +687,30 @@ export class EgWalkerEngine {
         : null;
     this.textEditor = editor;
     try {
+      const localVersions = new Array<number>(events.length);
       for (let index = 0; index < events.length; index++) {
-        const event = events[index]!;
-        const localVersion =
+        localVersions[index] =
           firstLocalVersion === undefined
-            ? this.requireLocalVersion(event.id)
+            ? this.requireLocalVersion(events[index]!.id)
             : firstLocalVersion + index;
+      }
+      let index = 0;
+      while (index < events.length) {
+        const localVersion = localVersions[index]!;
         this.registerIncrementalEvent(localVersion);
-        this.processEvent(localVersion, event.operation, false);
+        this.processEvent(localVersion, events[index]!.operation, false);
+        index++;
+        const nextIndex = this.extendObjectInsertRun(
+          localVersions,
+          (eventIndex) => events[eventIndex]!.operation,
+          index,
+          localVersion,
+          graph,
+        );
+        while (index < nextIndex) {
+          this.registerIncrementalEvent(localVersions[index]!);
+          index++;
+        }
       }
       this.flushPendingInsert();
     } finally {
@@ -761,17 +848,17 @@ export class EgWalkerEngine {
       if (item === undefined) {
         throw new Error(`Missing prepare record at index ${index}`);
       }
-      const placeholder = item.placeholder;
-      if (placeholder !== undefined) {
-        const ranges = placeholder.state.collectPrepareVisibleRanges(
-          placeholder.start + landing.offsetInRecord,
-          placeholder.end,
+      const visibility = visibilitySliceOf(item);
+      if (visibility !== undefined) {
+        const ranges = visibility.state.collectPrepareVisibleRanges(
+          visibility.start + landing.offsetInRecord,
+          visibility.end,
           end - index,
         );
         let visibleLength = 0;
         for (const range of ranges) {
-          const localStart = range.start - placeholder.start;
-          const localEnd = range.end - placeholder.start;
+          const localStart = range.start - visibility.start;
+          const localEnd = range.end - visibility.start;
           parts.push(
             materializeRecordContent(item.content, localStart, localEnd),
           );
@@ -807,6 +894,7 @@ export class EgWalkerEngine {
     return {
       retreatCount: this.retreatCount,
       advanceCount: this.advanceCount,
+      prepareTransitionCount: this.prepareTransitionCount,
       eventsProcessed: this.processedEventCount,
       nonConflictingRunCount: this.nonConflictingRunCount,
       fullReplayCount: this.fullReplayCount,
@@ -821,7 +909,9 @@ export class EgWalkerEngine {
         this.sequence.getStructuralOperationCount() +
         fugueStats.markerTreeOperations +
         this.segmentedPlaceholderStructuralOperationCount(),
+      sequenceOpStats: this.sequence.getSequenceOpStats(),
       recordSplitCount: this.recordSplitCount,
+      recordSplitByReason: { ...this.recordSplitByReason },
       prepareToggleCount: this.prepareToggleCount,
       placeholderStructuralOperations:
         this.restoredPlaceholderStructuralOperations +
@@ -833,10 +923,16 @@ export class EgWalkerEngine {
   restoreStats(stats: EngineStats): void {
     this.retreatCount = stats.retreatCount;
     this.advanceCount = stats.advanceCount;
+    this.prepareTransitionCount = stats.prepareTransitionCount;
     this.processedEventCount = stats.eventsProcessed;
     this.nonConflictingRunCount = stats.nonConflictingRunCount;
     this.fullReplayCount = stats.fullReplayCount;
-    this.peakSequenceRecordCount = stats.peakSequenceRecordCount;
+    // Compact/segmented export can expand one live record into several flat
+    // records; keep the peak at least as large as the restored record count.
+    this.peakSequenceRecordCount = Math.max(
+      stats.peakSequenceRecordCount,
+      this.sequence.length,
+    );
     this.integrationProbeCount = stats.integrationProbeCount;
     this.fugueOrder.restoreStats({
       comparisons: stats.fugueComparisons,
@@ -856,7 +952,11 @@ export class EgWalkerEngine {
       stats.sequenceTreeOperations -
         this.segmentedPlaceholderStructuralOperationCount(),
     );
+    this.sequence.restoreSequenceOpStats(
+      stats.sequenceOpStats ?? emptySequenceOpStats(),
+    );
     this.recordSplitCount = stats.recordSplitCount;
+    this.recordSplitByReason = { ...stats.recordSplitByReason };
     this.prepareToggleCount = stats.prepareToggleCount;
     this.restoredPlaceholderStructuralOperations =
       stats.placeholderStructuralOperations -
@@ -875,68 +975,191 @@ export class EgWalkerEngine {
 
     const rightBoundaryAliases = new Map<EventId, EventId>();
     for (const item of items) {
-      const placeholder = item.placeholder;
-      if (placeholder === undefined) {
+      const visibility = visibilitySliceOf(item);
+      if (visibility === undefined) {
         continue;
       }
-      const segments = placeholder.state.logicalSegmentsInRange(
-        placeholder.start,
-        placeholder.end,
+      const segments = visibility.state.logicalSegmentsInRange(
+        visibility.start,
+        visibility.end,
       );
       const rightmost = segments.at(-1);
-      if (rightmost !== undefined) {
-        rightBoundaryAliases.set(this.codec.itemIdOf(item), rightmost.id);
+      if (rightmost === undefined) {
+        continue;
       }
+      const rightmostId =
+        item.placeholder !== undefined
+          ? rightmost.id
+          : this.ordinarySegmentRecordId(
+              item,
+              rightmost.start - visibility.start,
+            );
+      rightBoundaryAliases.set(this.codec.itemIdOf(item), rightmostId);
     }
 
     const records: EngineSequenceRecord[] = [];
     for (const item of items) {
       const placeholder = item.placeholder;
-      if (placeholder === undefined) {
-        const record = this.codec.recordFromItem(item, itemAt);
-        const originLeft =
-          record.originLeft === null
-            ? null
-            : (rightBoundaryAliases.get(record.originLeft) ??
-              record.originLeft);
-        records.push(
-          originLeft === record.originLeft ? record : { ...record, originLeft },
-        );
+      if (placeholder !== undefined) {
+        for (const segment of placeholder.state.logicalSegmentsInRange(
+          placeholder.start,
+          placeholder.end,
+        )) {
+          records.push({
+            id: segment.id,
+            eventId: PLACEHOLDER_EVENT_ID,
+            content: materializeRecordContent(
+              item.content,
+              segment.start - placeholder.start,
+              segment.end - placeholder.start,
+            ),
+            originLeft: null,
+            originRight: null,
+            everDeleted: segment.everDeleted,
+            prepareState: segment.prepareState,
+            run: null,
+          });
+        }
         continue;
       }
 
-      for (const segment of placeholder.state.logicalSegmentsInRange(
-        placeholder.start,
-        placeholder.end,
-      )) {
-        records.push({
-          id: segment.id,
-          eventId: PLACEHOLDER_EVENT_ID,
-          content: materializeRecordContent(
-            item.content,
-            segment.start - placeholder.start,
-            segment.end - placeholder.start,
-          ),
-          originLeft: null,
-          originRight: null,
-          everDeleted: segment.everDeleted,
-          prepareState: segment.prepareState,
-          run: null,
-        });
+      const segmented = item.segmented;
+      if (segmented !== undefined) {
+        let previousId: EventId | null = null;
+        if (item.originLeft !== null) {
+          const originLeftId = this.codec.itemIdOf(
+            this.items.require(item.originLeft),
+          );
+          previousId = rightBoundaryAliases.get(originLeftId) ?? originLeftId;
+        }
+        for (const segment of segmented.state.logicalSegmentsInRange(
+          segmented.start,
+          segmented.end,
+        )) {
+          const localStart = segment.start - segmented.start;
+          const localEnd = segment.end - segmented.start;
+          // Live prepare weights AND insert-level prepareState with the
+          // delete cover. Export must do the same or a retreated insert can
+          // reappear after flat recovery into an empty prepare view.
+          const prepareState =
+            item.prepareState === 1 ? segment.prepareState : 0;
+          const record = this.ordinarySegmentRecord(
+            item,
+            localStart,
+            localEnd,
+            segment.everDeleted,
+            prepareState,
+            previousId,
+          );
+          records.push(record);
+          previousId = record.id;
+        }
+        continue;
       }
+
+      const record = this.codec.recordFromItem(item, itemAt);
+      const originLeft =
+        record.originLeft === null
+          ? null
+          : (rightBoundaryAliases.get(record.originLeft) ?? record.originLeft);
+      records.push(
+        originLeft === record.originLeft ? record : { ...record, originLeft },
+      );
     }
     return records;
+  }
+
+  private ordinarySegmentRecordId(
+    item: AugmentedCRDTItem,
+    localStart: number,
+  ): EventId {
+    if (item.run) {
+      const eventId = `${this.graph.agentTable.nameOf(item.agent)}:${item.sequence + localStart}`;
+      return `${eventId}:0`;
+    }
+    const eventId = this.codec.eventIdOf(item);
+    return `${eventId}:${item.offset + localStart}`;
+  }
+
+  private ordinarySegmentRecord(
+    item: AugmentedCRDTItem,
+    localStart: number,
+    localEnd: number,
+    everDeleted: boolean,
+    prepareState: number,
+    originLeft: EventId | null,
+  ): EngineSequenceRecord {
+    const content = materializeRecordContent(
+      item.content,
+      localStart,
+      localEnd,
+    );
+    if (item.run) {
+      const startSequence = item.sequence + localStart;
+      const replicaId = this.graph.agentTable.nameOf(item.agent);
+      const eventId = `${replicaId}:${startSequence}`;
+      return {
+        id: `${eventId}:0`,
+        eventId,
+        content,
+        originLeft,
+        originRight:
+          item.originRight === null
+            ? null
+            : this.codec.itemIdOf(this.items.require(item.originRight)),
+        everDeleted,
+        prepareState,
+        run: { replicaId, startSequence },
+      };
+    }
+    const eventId = this.codec.eventIdOf(item);
+    const offset = item.offset + localStart;
+    return {
+      id: `${eventId}:${offset}`,
+      eventId,
+      content,
+      originLeft,
+      originRight:
+        item.originRight === null
+          ? null
+          : this.codec.itemIdOf(this.items.require(item.originRight)),
+      everDeleted,
+      prepareState,
+      run: null,
+    };
   }
 
   getDeleteTargetRecords(): DeleteTargetRecord[] {
     this.flushPendingInsert();
     this.materializeSnapshotDeleteTargets();
+    // One sequence scan builds the owner index for every ordinary segment
+    // lookup below; avoid toArray() per target.
+    const ownersByState = this.segmentOwnersByState();
     const entries = this.deleteTargets.entries(
       (itemId) => this.codec.itemIdOf(this.items.require(itemId)),
       (target) =>
         target.state
           .logicalSegmentsInRange(target.start, target.end)
-          .map(({ id }) => id),
+          .map((segment) => {
+            const owner = this.ownerOfSegmentedState(
+              target.state,
+              segment.start,
+              ownersByState,
+            );
+            if (owner === null || owner.placeholder !== undefined) {
+              return segment.id;
+            }
+            const segmented = owner.segmented;
+            if (segmented === undefined) {
+              throw new Error(
+                `Missing ordinary segmented slice for item ${owner.id}`,
+              );
+            }
+            return this.ordinarySegmentRecordId(
+              owner,
+              segment.start - segmented.start,
+            );
+          }),
     );
     const records = entries.map((entry) => ({
       deleteEventId: this.graph.idAtLocalVersion(entry.deleteEvent),
@@ -949,16 +1172,23 @@ export class EgWalkerEngine {
     const order = new Map<EventId, number>();
     let rank = 0;
     this.sequence.forEach((item) => {
-      const placeholder = item.placeholder;
-      if (placeholder === undefined) {
+      const visibility = visibilitySliceOf(item);
+      if (visibility === undefined) {
         order.set(this.codec.itemIdOf(item), rank++);
         return;
       }
-      for (const segment of placeholder.state.logicalSegmentsInRange(
-        placeholder.start,
-        placeholder.end,
+      for (const segment of visibility.state.logicalSegmentsInRange(
+        visibility.start,
+        visibility.end,
       )) {
-        order.set(segment.id, rank++);
+        const id =
+          item.placeholder !== undefined
+            ? segment.id
+            : this.ordinarySegmentRecordId(
+                item,
+                segment.start - visibility.start,
+              );
+        order.set(id, rank++);
       }
     });
     return records.map((record) => ({
@@ -971,6 +1201,54 @@ export class EgWalkerEngine {
           : leftRank - rightRank;
       }),
     }));
+  }
+
+  private segmentOwnersByState(): Map<
+    VisibilityStateBackend<AugmentedCRDTItem>,
+    AugmentedCRDTItem[]
+  > {
+    const ownersByState = new Map<
+      VisibilityStateBackend<AugmentedCRDTItem>,
+      AugmentedCRDTItem[]
+    >();
+    this.sequence.forEach((item) => {
+      const visibility = visibilitySliceOf(item);
+      if (visibility === undefined) {
+        return;
+      }
+      const owners = ownersByState.get(visibility.state);
+      if (owners === undefined) {
+        ownersByState.set(visibility.state, [item]);
+        return;
+      }
+      owners.push(item);
+    });
+    return ownersByState;
+  }
+
+  private ownerOfSegmentedState(
+    state: VisibilityStateBackend<AugmentedCRDTItem>,
+    absoluteOffset: number,
+    ownersByState: Map<
+      VisibilityStateBackend<AugmentedCRDTItem>,
+      AugmentedCRDTItem[]
+    >,
+  ): AugmentedCRDTItem | null {
+    const owners = ownersByState.get(state);
+    if (owners === undefined) {
+      return null;
+    }
+    for (const item of owners) {
+      const visibility = visibilitySliceOf(item);
+      if (
+        visibility !== undefined &&
+        absoluteOffset >= visibility.start &&
+        absoluteOffset < visibility.end
+      ) {
+        return item;
+      }
+    }
+    return null;
   }
 
   private materializeRunDeleteTargets(): void {
@@ -1019,6 +1297,12 @@ export class EgWalkerEngine {
       ),
       eventIndexesComplete: this.eventIndexesComplete,
       stats: this.getStats(),
+      ordinaryDeleteSegmentation: this.ordinaryDeleteSegmentation,
+      experimentalSegmentedTypedRunExtension:
+        this.experimentalSegmentedTypedRunExtension,
+      diagnoseSequenceOps: this.sequence.isSequenceOpProfilingEnabled()
+        ? true
+        : undefined,
     };
   }
 
@@ -1051,6 +1335,7 @@ export class EgWalkerEngine {
     this.pendingInsert.reset();
     this.retreatCount = 0;
     this.advanceCount = 0;
+    this.prepareTransitionCount = 0;
     this.nonConflictingRunCount = 0;
     this.fullReplayCount = 0;
     const graphFrontier = state.graph.getFrontier();
@@ -1063,6 +1348,7 @@ export class EgWalkerEngine {
     this.peakSequenceRecordCount = items.length;
     this.integrationProbeCount = 0;
     this.recordSplitCount = 0;
+    this.recordSplitByReason = emptyRecordSplitByReason();
     this.prepareToggleCount = 0;
     this.restoredPlaceholderStructuralOperations = 0;
     this.useLinearIntegrationOracle = false;
@@ -1205,11 +1491,12 @@ export class EgWalkerEngine {
    *
    * The ordinary per-event path already coalesces these events into one CRDT
    * record, but still updates the ranked sequence and allocates replay
-   * bookkeeping once per scalar. Cold and checkpoint replay do not return
-   * transformed operations, so validate the whole suffix first and extend
-   * the shared record once. EventItemIndex resolves every skipped canonical
-   * ID through the run interval and RecordSplitter materializes interior
-   * anchors only if a later branch or delete needs them.
+   * bookkeeping once per scalar. Cold replay, checkpoint replay, and
+   * {@link applyEventBatch} do not return transformed operations, so validate
+   * the whole suffix first and extend the shared record once. EventItemIndex
+   * resolves every skipped canonical ID through the run interval and
+   * RecordSplitter materializes interior anchors only if a later branch or
+   * delete needs them.
    *
    * The batch path must mirror {@link applyInsert}'s coalescing gate, so
    * that deferred typed-run spans stay identical to eager per-event records:
@@ -1293,6 +1580,7 @@ export class EgWalkerEngine {
         firstSequence,
         appendedEvents,
         this.insertDeps,
+        this.experimentalSegmentedTypedRunExtension,
       )
     ) {
       return startEventIndex;
@@ -1337,6 +1625,7 @@ export class EgWalkerEngine {
       this.currentVersion,
       target,
     );
+    this.prepareTransitionCount++;
     this.beginPrepareTransition();
     try {
       for (let range = 0; range < transition.retreatRangeCount; range++) {
@@ -1364,14 +1653,23 @@ export class EgWalkerEngine {
    * of local versions, as {@link togglePackedRange} does over packed
    * offsets, and return how many of this engine's events, inserts and
    * deletes, the range holds.
+   *
+   * Insert spans use {@link EventGraph.keystrokeRunAtLocalVersion} so a
+   * contiguous canonical ID run is discovered from the ID-run index instead
+   * of re-checking agent and sequence on every local version.
    */
   private toggleObjectRange(start: number, end: number, delta: 1 | -1): number {
     const events = this.eventOrder;
     const graph = this.graph;
+    const keystrokes = this.keystrokeRun;
+    const limit = delta === 1 ? end : start - 1;
+    // A warm retained engine usually holds one contiguous insertion-rank run,
+    // so membership inside [start, end) is a range check once, not per event.
+    const dense = events.coversRange(start, end);
     let engineEvents = 0;
     let localVersion = delta === 1 ? start : end - 1;
     while (delta === 1 ? localVersion < end : localVersion >= start) {
-      if (!events.has(localVersion)) {
+      if (!dense && !events.has(localVersion)) {
         localVersion += delta;
         continue;
       }
@@ -1382,26 +1680,22 @@ export class EgWalkerEngine {
         continue;
       }
 
-      const agent =
-        graph.operationLengthAtLocalVersion(localVersion) === 1
-          ? graph.agentAt(localVersion)
-          : CUSTOM_EVENT_AGENT;
-      if (agent < 0) {
+      if (
+        !graph.keystrokeRunAtLocalVersion(
+          localVersion,
+          limit,
+          delta,
+          keystrokes,
+        )
+      ) {
         this.toggleInsertEvent(localVersion, delta);
         localVersion += delta;
         continue;
       }
-      const sequence = graph.sequenceAt(localVersion);
+      const { agent, sequence, limit: runLimit } = keystrokes;
       let length = 1;
       let scan = localVersion + delta;
-      while (
-        (delta === 1 ? scan < end : scan >= start) &&
-        events.has(scan) &&
-        graph.isInsertAtLocalVersion(scan) &&
-        graph.operationLengthAtLocalVersion(scan) === 1 &&
-        graph.agentAt(scan) === agent &&
-        graph.sequenceAt(scan) === sequence + length * delta
-      ) {
+      while (scan !== runLimit && (dense || events.has(scan))) {
         length++;
         scan += delta;
       }
@@ -1454,6 +1748,7 @@ export class EgWalkerEngine {
     rangeStart: number,
     rangeEnd: number,
   ): void {
+    this.prepareTransitionCount++;
     this.beginPrepareTransition();
     try {
       for (let range = 0; range < transition.retreatRangeCount; range++) {
@@ -1766,6 +2061,7 @@ export class EgWalkerEngine {
         firstSequence,
         appendedEvents,
         this.insertDeps,
+        this.experimentalSegmentedTypedRunExtension,
       )
     ) {
       return startOrderIndex;
@@ -1818,16 +2114,17 @@ export class EgWalkerEngine {
       return startOrderIndex;
     }
 
-    const placeholder = candidate.placeholder;
+    let visibility = visibilitySliceOf(candidate);
     const availableEvents =
-      placeholder !== undefined
-        ? placeholder.state.prepareLengthInRange(
-            placeholder.start + landing.offsetInRecord,
-            placeholder.end,
+      visibility !== undefined
+        ? visibility.state.prepareLengthInRange(
+            visibility.start + landing.offsetInRecord,
+            visibility.end,
           )
         : candidate.run &&
             typeof candidate.content === "string" &&
-            candidate.prepareState === 1
+            candidate.prepareState === 1 &&
+            !candidate.everDeleted
           ? candidate.content.length - landing.offsetInRecord
           : 0;
     if (availableEvents < 2) {
@@ -1863,10 +2160,26 @@ export class EgWalkerEngine {
       orderIndex,
     );
 
-    if (placeholder !== undefined) {
-      const state = placeholder.state;
+    const coversWholeRecord =
+      visibility === undefined &&
+      landing.offsetInRecord === 0 &&
+      appendedEvents >= candidate.content.length;
+    if (
+      this.ordinaryDeleteSegmentation !== OrdinaryDeleteSegmentation.Off &&
+      visibility === undefined &&
+      !coversWholeRecord &&
+      candidate.agent !== PLACEHOLDER_AGENT &&
+      candidate.run &&
+      !candidate.everDeleted &&
+      candidate.prepareState === 1
+    ) {
+      visibility = this.ensureOrdinarySegmented(candidate);
+    }
+
+    if (visibility !== undefined) {
+      const state = visibility.state;
       const result = state.deletePrepareVisibleUnitsInSlice(
-        placeholder,
+        visibility,
         landing.offsetInRecord,
         appendedEvents,
       );
@@ -1876,7 +2189,7 @@ export class EgWalkerEngine {
       }
       if (batchedEvents !== appendedEvents) {
         throw new Error(
-          `Packed placeholder delete run applied ${batchedEvents} of ${appendedEvents} events`,
+          `Packed segmented delete run applied ${batchedEvents} of ${appendedEvents} events`,
         );
       }
 
@@ -1898,7 +2211,7 @@ export class EgWalkerEngine {
       }
       if (consumed !== appendedEvents) {
         throw new Error(
-          `Packed placeholder delete run recorded ${consumed} of ${appendedEvents} events`,
+          `Packed segmented delete run recorded ${consumed} of ${appendedEvents} events`,
         );
       }
       this.sequence.updateItem(candidate);
@@ -1983,6 +2296,7 @@ export class EgWalkerEngine {
     this.graph = options.eventGraph ?? new EventGraph();
     this.eventItems.clear();
     this.deleteTargets.clear();
+    this.segmentedPlaceholders.clear();
     this.items.clear();
     this.originLeftIndex.clear();
     this.fugueOrder.clear(options.integrationMode === "indexed");
@@ -1996,18 +2310,29 @@ export class EgWalkerEngine {
     this.pendingInsert.reset();
     this.retreatCount = 0;
     this.advanceCount = 0;
+    this.prepareTransitionCount = 0;
     this.nonConflictingRunCount = 0;
     this.fullReplayCount = 0;
     this.processedEventCount = 0;
     this.peakSequenceRecordCount = 0;
     this.integrationProbeCount = 0;
     this.recordSplitCount = 0;
+    this.recordSplitByReason = emptyRecordSplitByReason();
     this.prepareToggleCount = 0;
     this.restoredPlaceholderStructuralOperations = 0;
     this.useLinearIntegrationOracle =
       options.integrationMode === "linear-oracle";
     this.integrationScanBudget =
       options.integrationScanBudget ?? DEFAULT_INTEGRATION_SCAN_BUDGET;
+    this.ordinaryDeleteSegmentation =
+      resolveOrdinaryDeleteSegmentation(options);
+    this.experimentalSegmentedTypedRunExtension =
+      options.experimentalSegmentedTypedRunExtension === true;
+    // Match the current option every reset: a prior generate with diagnostics
+    // on must not keep collecting after a later generate disables them.
+    // Ordinary sequence.clear() does not touch this flag; recovery enables it
+    // before rebuilding when the captured state requested diagnostics.
+    this.sequence.setSequenceOpProfiling(options.diagnoseSequenceOps === true);
     this.integrationScanProbes = 0;
     this.objectInsertTail = null;
     this.objectInsertNextPrepareIndex = -1;
@@ -2051,6 +2376,7 @@ export class EgWalkerEngine {
       prepareState: 1,
       run: false,
       placeholder: undefined,
+      segmented: undefined,
       external: undefined,
       sequenceLeaf: null,
       runNode: null,
@@ -2086,6 +2412,71 @@ export class EgWalkerEngine {
     placeholder.placeholder = slice;
     this.segmentedPlaceholders.add(state);
     this.sequence.updateItem(placeholder);
+  }
+
+  private tryEnsureOrdinarySegmented(
+    item: AugmentedCRDTItem,
+  ): NonNullable<AugmentedCRDTItem["segmented"]> | null {
+    if (this.ordinaryDeleteSegmentation === OrdinaryDeleteSegmentation.Off) {
+      return null;
+    }
+    return this.ensureOrdinarySegmented(item);
+  }
+
+  /**
+   * Attach prepare/effect segmentation to an ordinary multi-unit record so
+   * partial deletes can update cover without
+   * {@link RecordSplitReason.DeleteIsolate}.
+   */
+  private ensureOrdinarySegmented(
+    item: AugmentedCRDTItem,
+  ): NonNullable<AugmentedCRDTItem["segmented"]> {
+    const existing = item.segmented;
+    if (existing !== undefined) {
+      return existing;
+    }
+    if (item.placeholder !== undefined) {
+      throw new Error(
+        `Ordinary segmented state cannot attach to checkpoint placeholder ${item.id}`,
+      );
+    }
+    if (item.agent === PLACEHOLDER_AGENT) {
+      throw new Error(
+        `Ordinary segmented state requires a non-placeholder record ${item.id}`,
+      );
+    }
+    if (item.content.length <= 1) {
+      throw new Error(
+        `Ordinary segmented state requires a multi-unit record ${item.id}`,
+      );
+    }
+    if (item.everDeleted || item.prepareState !== 1) {
+      throw new Error(
+        `Ordinary segmented state requires uniform prepare/effect scalars on ${item.id}`,
+      );
+    }
+
+    const allocateSegmentId = (): EventId =>
+      formatPlaceholderId(this.placeholderCounter++);
+    const initialId = allocateSegmentId();
+    const state: VisibilityStateBackend<AugmentedCRDTItem> =
+      this.ordinaryDeleteSegmentation === OrdinaryDeleteSegmentation.Compact
+        ? new CompactOrdinaryVisibilityState<AugmentedCRDTItem>(
+            item.content.length,
+            initialId,
+            allocateSegmentId,
+          )
+        : new SegmentedPlaceholderState<AugmentedCRDTItem>(
+            item.content.length,
+            initialId,
+            allocateSegmentId,
+          );
+    const slice = state.createInitialPhysicalSlice();
+    slice.attachOwner(item);
+    item.segmented = slice;
+    this.segmentedPlaceholders.add(state);
+    this.sequence.updateItem(item);
+    return slice;
   }
 
   /** Register a restored item under the event it names in its record. */
@@ -2257,7 +2648,8 @@ export class EgWalkerEngine {
 
   /**
    * Add `delta` to an item's prepare state and refresh its weights in the
-   * transition's weight batch.
+   * transition's weight batch. Ordinary segmented records keep this scalar as
+   * the insert-level prepare flag; delete cover lives in {@link segmented}.
    */
   private togglePrepareState(item: AugmentedCRDTItem, delta: 1 | -1): void {
     item.prepareState += delta;
@@ -2372,7 +2764,7 @@ export class EgWalkerEngine {
    * from a concurrent delete of the same character, starts a new one.
    */
   private collectPlaceholderPrepareRange(
-    state: SegmentedPlaceholderState<AugmentedCRDTItem>,
+    state: VisibilityStateBackend<AugmentedCRDTItem>,
     start: number,
     end: number,
     delta: 1 | -1,
@@ -2453,14 +2845,14 @@ export class EgWalkerEngine {
   private materializeEffectVisibleText(): PersistentUtf16Rope {
     return PersistentUtf16Rope.assemble((assembler) => {
       this.sequence.forEach((item) => {
-        const placeholder = item.placeholder;
-        if (placeholder !== undefined) {
-          for (const range of placeholder.state.collectEffectVisibleRanges(
-            placeholder.start,
-            placeholder.end,
+        const visibility = visibilitySliceOf(item);
+        if (visibility !== undefined) {
+          for (const range of visibility.state.collectEffectVisibleRanges(
+            visibility.start,
+            visibility.end,
           )) {
-            const start = range.start - placeholder.start;
-            const end = range.end - placeholder.start;
+            const start = range.start - visibility.start;
+            const end = range.end - visibility.start;
             if (typeof item.content === "string") {
               assembler.appendText(item.content.slice(start, end));
             } else {
@@ -2535,6 +2927,8 @@ export class EgWalkerEngine {
       this.integrationScanBudget.initial +
       this.integrationScanBudget.perRecord * this.sequence.length -
       this.integrationScanProbes,
+    allowSegmentedTypedRunExtension: () =>
+      this.experimentalSegmentedTypedRunExtension,
   };
 
   private readonly deleteDeps: DeleteHandlerDeps = {
@@ -2551,6 +2945,7 @@ export class EgWalkerEngine {
       }
       this.resultingText = this.resultingText.delete(index, length);
     },
+    ensureOrdinarySegmented: (item) => this.tryEnsureOrdinarySegmented(item),
   };
 
   private flushPendingInsert(): void {
@@ -2572,6 +2967,17 @@ export class EgWalkerEngine {
     return this.items.require(itemId);
   }
 }
+
+const resolveOrdinaryDeleteSegmentation = (
+  options: GenerateOptions,
+): OrdinaryDeleteSegmentationMode => {
+  if (options.ordinaryDeleteSegmentation !== undefined) {
+    return options.ordinaryDeleteSegmentation;
+  }
+  return options.experimentalSegmentedOrdinaryDeletes === true
+    ? OrdinaryDeleteSegmentation.Treap
+    : OrdinaryDeleteSegmentation.Off;
+};
 
 const inferNextPlaceholderCounter = (
   items: ReadonlyArray<AugmentedCRDTItem>,

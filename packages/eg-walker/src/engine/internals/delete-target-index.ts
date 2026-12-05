@@ -1,6 +1,6 @@
 import type { EventId } from "../../types";
 import type { AugmentedCRDTItem, ItemKey } from "./engine-types";
-import type { SegmentedPlaceholderState } from "./segmented-placeholder";
+import type { VisibilityStateBackend } from "./segmented-placeholder";
 
 export interface DeleteTargetRecord {
   readonly deleteEventId: EventId;
@@ -16,7 +16,7 @@ export interface CompactDeleteTargetRecords {
 
 export interface PlaceholderDeleteTarget {
   readonly kind: "placeholder-range";
-  readonly state: SegmentedPlaceholderState<AugmentedCRDTItem>;
+  readonly state: VisibilityStateBackend<AugmentedCRDTItem>;
   readonly start: number;
   readonly end: number;
 }
@@ -160,11 +160,11 @@ export class DeleteTargetIndex {
   private targetItemIds: number[] = [0];
 
   private placeholderStateRefs = new WeakMap<
-    SegmentedPlaceholderState<AugmentedCRDTItem>,
+    VisibilityStateBackend<AugmentedCRDTItem>,
     number
   >();
   private placeholderStates: Array<
-    SegmentedPlaceholderState<AugmentedCRDTItem> | undefined
+    VisibilityStateBackend<AugmentedCRDTItem> | undefined
   > = [undefined];
 
   private activeGroup = EMPTY_HANDLE;
@@ -324,7 +324,7 @@ export class DeleteTargetIndex {
 
   appendPlaceholderRange(
     group: DeleteTargetGroupHandle,
-    state: SegmentedPlaceholderState<AugmentedCRDTItem>,
+    state: VisibilityStateBackend<AugmentedCRDTItem>,
     start: number,
     end: number,
   ): void {
@@ -471,7 +471,7 @@ export class DeleteTargetIndex {
 
   placeholderStateOf(
     target: DeleteTargetHandle,
-  ): SegmentedPlaceholderState<AugmentedCRDTItem> {
+  ): VisibilityStateBackend<AugmentedCRDTItem> {
     if (this.kindOf(target) !== DELETE_TARGET_KIND.PLACEHOLDER) {
       throw new Error(`Delete target ${target} is not a placeholder target`);
     }
@@ -537,7 +537,7 @@ export class DeleteTargetIndex {
   /** Store one placeholder range without allocating a runtime target object. */
   recordPlaceholderRange(
     deleteEvent: number,
-    state: SegmentedPlaceholderState<AugmentedCRDTItem>,
+    state: VisibilityStateBackend<AugmentedCRDTItem>,
     start: number,
     end: number,
   ): void {
@@ -556,7 +556,7 @@ export class DeleteTargetIndex {
   /** Store a placeholder target without materializing the packed delete ID. */
   recordPackedPlaceholderRange(
     deleteOrderIndex: number,
-    state: SegmentedPlaceholderState<AugmentedCRDTItem>,
+    state: VisibilityStateBackend<AugmentedCRDTItem>,
     start: number,
     end: number,
   ): void {
@@ -862,7 +862,7 @@ export class DeleteTargetIndex {
   }
 
   private internPlaceholderState(
-    state: SegmentedPlaceholderState<AugmentedCRDTItem>,
+    state: VisibilityStateBackend<AugmentedCRDTItem>,
   ): number {
     const existing = this.placeholderStateRefs.get(state);
     if (existing !== undefined) {
@@ -1069,7 +1069,7 @@ export class DeleteTargetIndex {
   }
 
   private assertPlaceholderRange(
-    state: SegmentedPlaceholderState<AugmentedCRDTItem>,
+    state: VisibilityStateBackend<AugmentedCRDTItem>,
     start: number,
     end: number,
   ): void {

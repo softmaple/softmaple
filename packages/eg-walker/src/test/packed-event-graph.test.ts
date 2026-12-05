@@ -229,6 +229,17 @@ describe("PackedEventGraphBase.keystrokeRunAt", () => {
     // Assert
     expect(runs).toEqual([null, null, null]);
   });
+
+  it("exposes the same keystroke runs over live local versions", () => {
+    const graph = addedKeystrokeGraph();
+    const run: PackedKeystrokeRun = { agent: -1, sequence: -1, limit: -1 };
+    expect(graph.keystrokeRunAtLocalVersion(0, 11, 1, run)).toBe(true);
+    expect(run).toMatchObject({ sequence: 0, limit: 3 });
+    expect(graph.keystrokeRunAtLocalVersion(7, 11, 1, run)).toBe(true);
+    expect(run).toMatchObject({ sequence: 6, limit: 9 });
+    expect(graph.keystrokeRunAtLocalVersion(5, 11, 1, run)).toBe(false);
+    expect(graph.keystrokeRunAtLocalVersion(10, 11, 1, run)).toBe(false);
+  });
 });
 
 // Helpers

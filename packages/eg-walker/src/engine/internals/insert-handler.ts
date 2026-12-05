@@ -41,6 +41,11 @@ export interface InsertHandlerDeps {
   readonly integrationScanLimit: () => number;
   /** Formats an item's event ID for the linear scan's tie-breaks. */
   readonly eventIdOf: (item: AugmentedCRDTItem) => EventId;
+  /**
+   * When true, typed-run extension may append onto ordinary records that
+   * already carry segmented delete/effect state.
+   */
+  readonly allowSegmentedTypedRunExtension: () => boolean;
 }
 
 export interface InsertTailResult {
@@ -61,6 +66,7 @@ export const canExtendTypedRun = (
   startSequence: number,
   additionalLength: number,
   deps: InsertHandlerDeps,
+  allowSegmentedExtension = false,
 ): boolean =>
   typeof item.content === "string" &&
   item.run &&
@@ -68,6 +74,7 @@ export const canExtendTypedRun = (
   item.sequence + item.content.length === startSequence &&
   item.prepareState === 1 &&
   !item.everDeleted &&
+  (item.segmented === undefined || allowSegmentedExtension) &&
   !deps.originLeftIndex.has(item.id) &&
   deps.eventItems.canExtendRunItem(item, additionalLength);
 
@@ -85,13 +92,20 @@ export const applyTypedRunExtension = (
     throw new Error("Typed-run extension requires materialized text");
   }
   const previousLength = item.content.length;
+  // Segmented records may hide deleted units: the effect document offset is
+  // the effect-visible width, not the full content length.
+  const previousEffectLength = item.segmented?.effectLength ?? previousLength;
   item.content += insertedText;
+  const visibility = item.segmented;
+  if (visibility !== undefined) {
+    visibility.state.extendContentLength(insertedText.length);
+  }
   deps.sequence.updateItem(item);
   if (deferTextMaterialization) {
     return null;
   }
 
-  const effectIndex = deps.itemToEffectIndex(item) + previousLength;
+  const effectIndex = deps.itemToEffectIndex(item) + previousEffectLength;
   deps.pendingInsert.append(effectIndex, insertedText, deps.applyPendingSplice);
   return effectIndex;
 };
@@ -235,6 +249,7 @@ export const applyInsert = (
       eventSequence,
       insertedText.length,
       deps,
+      deps.allowSegmentedTypedRunExtension(),
     )
   ) {
     const effectIndex = applyTypedRunExtension(
@@ -288,6 +303,7 @@ export const applyInsert = (
     prepareState: 1,
     run: canonical && insertedText.length === 1,
     placeholder: undefined,
+    segmented: undefined,
     external: undefined,
     sequenceLeaf: null,
     runNode: null,

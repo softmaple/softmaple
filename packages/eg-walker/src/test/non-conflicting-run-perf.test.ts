@@ -417,6 +417,74 @@ describe("Section 3.4 non-conflicting-run fast path", () => {
     );
   });
 
+  it("extends warm applyEventBatch canonical suffixes with one structural update", () => {
+    const seed = buildLinearInsertTrace(64);
+    // Continue the same canonical agent/sequence so the warm batch can extend
+    // the seed typed run, not only coalesce within the suffix.
+    const suffix: GraphEvent[] = Array.from({ length: 2_048 }, (_, index) => {
+      const sequence = seed.length + index;
+      return {
+        id: `n:${sequence}`,
+        parentVersion: new Set([`n:${sequence - 1}`]),
+        operation: {
+          type: OPERATION_TYPE.INSERT,
+          index: sequence,
+          text: "x",
+        },
+        timestamp: sequence,
+      };
+    });
+    const seedGraph = EventGraph.fromEvents(seed);
+    const batchedEngine = new EgWalkerEngine();
+    batchedEngine.generate(seed, "", {
+      eventGraph: seedGraph,
+      collectTransformedOperations: false,
+    });
+    const scalarEngine = new EgWalkerEngine();
+    scalarEngine.generate(seed, "", {
+      eventGraph: seedGraph,
+      collectTransformedOperations: false,
+    });
+
+    const fullGraph = EventGraph.fromEvents([...seed, ...suffix]);
+    const firstLocalVersion = seed.length;
+    const beforeBatched = batchedEngine.getStats().sequenceTreeOperations;
+    const beforeScalar = scalarEngine.getStats().sequenceTreeOperations;
+
+    // Single-event batches clear the insert tail each call, so each keystroke
+    // pays a separate typed-run extension. The multi-event batch absorbs the
+    // suffix in one structural update.
+    for (let index = 0; index < suffix.length; index++) {
+      const event = suffix[index]!;
+      scalarEngine.applyEventBatch(
+        [{ id: event.id, operation: event.operation }],
+        fullGraph,
+        firstLocalVersion + index,
+      );
+    }
+    const batchedText = batchedEngine.applyEventBatch(
+      suffix.map(({ id, operation }) => ({ id, operation })),
+      fullGraph,
+      firstLocalVersion,
+    );
+
+    expect(batchedText.toString()).toBe(scalarEngine.getText());
+    expect(batchedEngine.getSequenceRecords()).toEqual(
+      scalarEngine.getSequenceRecords(),
+    );
+    expect(batchedEngine.getStats()).toMatchObject({
+      eventsProcessed: seed.length + suffix.length,
+      nonConflictingRunCount: seed.length + suffix.length,
+      fullReplayCount: 0,
+      sequenceRecordCount: 1,
+    });
+    const batchedTreeOps =
+      batchedEngine.getStats().sequenceTreeOperations - beforeBatched;
+    const scalarTreeOps =
+      scalarEngine.getStats().sequenceTreeOperations - beforeScalar;
+    expect(batchedTreeOps * 16).toBeLessThan(scalarTreeOps);
+  });
+
   it("resolves skipped run ids across interior branch and delete splits", () => {
     const linear = Array.from(
       { length: 64 },

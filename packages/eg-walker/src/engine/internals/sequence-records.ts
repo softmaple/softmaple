@@ -155,6 +155,7 @@ export class ItemIdCodec {
         prepareState: record.prepareState,
         run: identity.run,
         placeholder: undefined,
+        segmented: undefined,
         external: identity.external,
         sequenceLeaf: null,
         runNode: null,

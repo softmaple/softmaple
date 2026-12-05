@@ -2328,9 +2328,11 @@ export class EgWalkerEngine {
       resolveOrdinaryDeleteSegmentation(options);
     this.experimentalSegmentedTypedRunExtension =
       options.experimentalSegmentedTypedRunExtension === true;
-    if (options.diagnoseSequenceOps === true) {
-      this.sequence.enableSequenceOpProfiling();
-    }
+    // Match the current option every reset: a prior generate with diagnostics
+    // on must not keep collecting after a later generate disables them.
+    // Ordinary sequence.clear() does not touch this flag; recovery enables it
+    // before rebuilding when the captured state requested diagnostics.
+    this.sequence.setSequenceOpProfiling(options.diagnoseSequenceOps === true);
     this.integrationScanProbes = 0;
     this.objectInsertTail = null;
     this.objectInsertNextPrepareIndex = -1;

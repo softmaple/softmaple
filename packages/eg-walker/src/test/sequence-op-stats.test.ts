@@ -36,6 +36,25 @@ describe("IndexedSequence sequence-op attribution", () => {
     expect(sequence.getStructuralOperationCount()).toBeGreaterThan(0);
   });
 
+  it("disables fine-grained counters when profiling is turned off", () => {
+    const items = [item("a"), item("b"), item("c")];
+    const sequence = new IndexedSequence<Item>(
+      (value) => value.prepare,
+      (value) => value.effect,
+      items,
+    );
+    sequence.enableSequenceOpProfiling();
+    sequence.restoreSequenceOpStats(emptySequenceOpStats());
+    expect(sequence.itemAfter(items[0]!)).toBe(items[1]!);
+    expect(sequence.getSequenceOpStats().cursorHit).toBeGreaterThan(0);
+
+    sequence.setSequenceOpProfiling(false);
+    sequence.restoreSequenceOpStats(emptySequenceOpStats());
+    expect(sequence.itemAfter(items[0]!)).toBe(items[1]!);
+    expect(sequence.isSequenceOpProfilingEnabled()).toBe(false);
+    expect(sequence.getSequenceOpStats().cursorHit).toBe(0);
+  });
+
   it("attributes aggregate categories that sum to the structural count", () => {
     const sequence = new IndexedSequence<Item>(
       (value) => value.prepare,

@@ -31,6 +31,8 @@ describe("CodeRabbit segmentation review fixes", () => {
     );
     expect(state.logicalSegments()).toHaveLength(1);
     expect(state.logicalSegments()[0]!.end).toBe(3);
+    const slice = state.createInitialPhysicalSlice();
+    expect(slice.end).toBe(3);
 
     state.extendContentLength(2);
     const after = state.logicalSegments();
@@ -38,6 +40,29 @@ describe("CodeRabbit segmentation review fixes", () => {
     expect(after[0]!.end).toBe(5);
     expect(state.effectLength).toBe(5);
     expect(state.prepareLength).toBe(5);
+    expect(slice.end).toBe(5);
+    expect(slice.prepareLength).toBe(5);
+    expect(slice.effectLength).toBe(5);
+  });
+
+  it("appends a fresh logical segment when the covered tail cannot grow in place", () => {
+    let serial = 1;
+    const state = new SegmentedPlaceholderState<object>(
+      3,
+      "seg:0",
+      () => `seg:${serial++}`,
+    );
+    const slice = state.createInitialPhysicalSlice();
+    state.deletePrepareVisible(0, 3, 3);
+    expect(state.prepareLength).toBe(0);
+    expect(state.effectLength).toBe(0);
+
+    state.extendContentLength(2);
+    expect(state.length).toBe(5);
+    expect(state.prepareLength).toBe(2);
+    expect(state.effectLength).toBe(2);
+    expect(slice.end).toBe(5);
+    expect(state.logicalSegments().length).toBeGreaterThan(1);
   });
 
   it("keeps recovery peak at least the restored record count", () => {

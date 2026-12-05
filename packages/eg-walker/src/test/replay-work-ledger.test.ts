@@ -3,9 +3,12 @@ import { describe, expect, it } from "vitest";
 import { OPERATION_TYPE } from "../constants/operation-types";
 import { EgWalkerReplica } from "../core/replica";
 import {
+  emptyReplayWorkLedger,
   replayWorkRatios,
   splitReplaySuffix,
 } from "../core/internals/replay-work-ledger";
+import { EgWalkerEngine } from "../engine/eg-walker-engine";
+import { EventGraph } from "../graph/event-graph";
 import type { GraphEvent } from "../types";
 
 const linearEvents = (author: string, count: number): GraphEvent[] => {
@@ -25,6 +28,60 @@ const linearEvents = (author: string, count: number): GraphEvent[] => {
 };
 
 describe("replay work ledger", () => {
+  it("starts empty", () => {
+    expect(emptyReplayWorkLedger()).toEqual({
+      newlyIntegratedEvents: 0,
+      replayEventApplications: 0,
+      historicalEventReapplications: 0,
+      newEventsProcessedThroughReplay: 0,
+      fullReplayEpisodes: 0,
+      partialReplayEpisodes: 0,
+    });
+  });
+
+  it("turns sequence-op profiling off on a later generate without diagnostics", () => {
+    const graph = new EventGraph();
+    const concurrent: GraphEvent[] = [
+      {
+        id: "alice:0",
+        parentVersion: new Set(),
+        operation: { type: OPERATION_TYPE.INSERT, index: 0, text: "a" },
+        timestamp: 0,
+      },
+      {
+        id: "bob:0",
+        parentVersion: new Set(),
+        operation: { type: OPERATION_TYPE.INSERT, index: 0, text: "b" },
+        timestamp: 1,
+      },
+    ];
+    for (const next of concurrent) graph.addEvent(next);
+    const engine = new EgWalkerEngine();
+    engine.generate(concurrent, "", {
+      eventGraph: graph,
+      diagnoseSequenceOps: true,
+      collectTransformedOperations: false,
+    });
+    expect(engine.captureRecoveryState().diagnoseSequenceOps).toBe(true);
+    expect(
+      Object.values(engine.getStats().sequenceOpStats).some(
+        (count) => count > 0,
+      ),
+    ).toBe(true);
+
+    engine.generate(concurrent, "", {
+      eventGraph: graph,
+      diagnoseSequenceOps: false,
+      collectTransformedOperations: false,
+    });
+    expect(engine.captureRecoveryState().diagnoseSequenceOps).toBeUndefined();
+    expect(
+      Object.values(engine.getStats().sequenceOpStats).every(
+        (count) => count === 0,
+      ),
+    ).toBe(true);
+  });
+
   it("splits suffix into historical and newly received portions", () => {
     expect(splitReplaySuffix(100, 40, 10)).toEqual({
       suffixLength: 60,

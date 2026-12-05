@@ -202,6 +202,16 @@ export class IndexedSequence<T extends IndexedSequenceItem<T>> {
     this.sequenceOpProfiling = true;
   }
 
+  /**
+   * Set whether fine-grained {@link SequenceOpStats} are collected. Ordinary
+   * {@link clear} leaves this flag alone so recovery can enable profiling
+   * before rebuilding the sequence; generation {@code resetState} sets it
+   * from the current {@code diagnoseSequenceOps} option.
+   */
+  setSequenceOpProfiling(enabled: boolean): void {
+    this.sequenceOpProfiling = enabled;
+  }
+
   isSequenceOpProfilingEnabled(): boolean {
     return this.sequenceOpProfiling;
   }

@@ -956,9 +956,13 @@ describe("packed critical-section replay planning", () => {
     expect(plan!.eventIdAt(deleteOrderIndex)).toBe("delete:0");
     expect(plan!.eventOffsetAt(deleteOrderIndex)).not.toBe(deleteOrderIndex);
 
-    const packedLazyTarget = vi.spyOn(
+    const packedLazyRunTarget = vi.spyOn(
       DeleteTargetIndex.prototype,
       "recordPackedRunEvent",
+    );
+    const packedSegmentedTarget = vi.spyOn(
+      DeleteTargetIndex.prototype,
+      "recordPackedPlaceholderRange",
     );
     const stringLazyTarget = vi.spyOn(
       DeleteTargetIndex.prototype,
@@ -974,9 +978,11 @@ describe("packed critical-section replay planning", () => {
       PersistentUtf16Rope.from(""),
     );
     packedEngine.preparePackedRetention(plan!, 0, plan!.sectionCount);
-    const packedLazyTargetCount = packedLazyTarget.mock.calls.length;
+    const packedLazyRunTargetCount = packedLazyRunTarget.mock.calls.length;
+    const packedSegmentedTargetCount = packedSegmentedTarget.mock.calls.length;
     const stringLazyTargetCount = stringLazyTarget.mock.calls.length;
-    packedLazyTarget.mockRestore();
+    packedLazyRunTarget.mockRestore();
+    packedSegmentedTarget.mockRestore();
     stringLazyTarget.mockRestore();
 
     const objectEngine = new EgWalkerEngine();
@@ -986,7 +992,10 @@ describe("packed critical-section replay planning", () => {
       collectTransformedOperations: false,
     });
 
-    expect(packedLazyTargetCount).toBe(15);
+    // Default path keeps lazy RUN_EVENT targets for batched typed-run deletes.
+    // Experimental ordinary segmented deletes are opt-in and not enabled here.
+    expect(packedLazyRunTargetCount).toBe(15);
+    expect(packedSegmentedTargetCount).toBe(0);
     expect(stringLazyTargetCount).toBe(0);
     expect(packedGenerated.text).toBe("x".repeat(16));
     expect(packedGenerated.text).toBe(objectGenerated.text);

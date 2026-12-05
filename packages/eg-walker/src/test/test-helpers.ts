@@ -34,20 +34,22 @@ export const unindexed = <T extends object>(
 
 type CRDTItemIndexFields =
   | "placeholder"
+  | "segmented"
   | "external"
   | "sequenceLeaf"
   | "runNode";
 
 /**
- * A new engine item from its record fields; `placeholder` and `external`
- * default to `undefined` and no index holds the item yet.
+ * A new engine item from its record fields; `placeholder`, `segmented`, and
+ * `external` default to `undefined` and no index holds the item yet.
  */
 export const crdtItem = (
   fields: Omit<AugmentedCRDTItem, CRDTItemIndexFields> &
-    Partial<Pick<AugmentedCRDTItem, "placeholder" | "external">>,
+    Partial<Pick<AugmentedCRDTItem, "placeholder" | "segmented" | "external">>,
 ): AugmentedCRDTItem => ({
   ...fields,
   placeholder: fields.placeholder,
+  segmented: fields.segmented,
   external: fields.external,
   sequenceLeaf: null,
   runNode: null,

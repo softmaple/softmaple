@@ -68,6 +68,7 @@ export const canExtendTypedRun = (
   item.sequence + item.content.length === startSequence &&
   item.prepareState === 1 &&
   !item.everDeleted &&
+  item.segmented === undefined &&
   !deps.originLeftIndex.has(item.id) &&
   deps.eventItems.canExtendRunItem(item, additionalLength);
 
@@ -288,6 +289,7 @@ export const applyInsert = (
     prepareState: 1,
     run: canonical && insertedText.length === 1,
     placeholder: undefined,
+    segmented: undefined,
     external: undefined,
     sequenceLeaf: null,
     runNode: null,

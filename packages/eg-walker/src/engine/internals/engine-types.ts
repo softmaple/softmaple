@@ -83,6 +83,14 @@ export interface AugmentedCRDTItem
   /** Deferred checkpoint state; `undefined` for ordinary records. */
   placeholder: PlaceholderPhysicalSlice<AugmentedCRDTItem> | undefined;
   /**
+   * Lazily attached prepare/effect segmentation for ordinary typed-run and
+   * insert-run records. When present, partial deletes update this cover tree
+   * instead of physically isolating middle slices (`DeleteIsolate`). True
+   * checkpoint placeholders keep using {@link placeholder}; the two fields are
+   * mutually exclusive.
+   */
+  segmented: PlaceholderPhysicalSlice<AugmentedCRDTItem> | undefined;
+  /**
    * Verbatim string IDs of an item restored from a record whose IDs do not
    * follow the `${eventId}:${offset}` scheme, so it round-trips unchanged.
    */
@@ -97,6 +105,12 @@ export interface ExternalItemIds {
   readonly id: EventId;
   readonly eventId: EventId;
 }
+
+/** Checkpoint placeholder slice or ordinary segmented-delete slice, if any. */
+export const visibilitySliceOf = (
+  item: AugmentedCRDTItem,
+): PlaceholderPhysicalSlice<AugmentedCRDTItem> | undefined =>
+  item.placeholder ?? item.segmented;
 
 /**
  * Why {@link RecordSplitter} carved one record into two.
@@ -249,6 +263,18 @@ export interface GenerateOptions {
    * {@link DEFAULT_INTEGRATION_SCAN_BUDGET}.
    */
   readonly integrationScanBudget?: IntegrationScanBudget;
+  /**
+   * Experimental: attach placeholder-style prepare/effect segmentation to
+   * ordinary typed-run and insert-run records on partial deletes so those
+   * deletes avoid {@link RecordSplitReason.DeleteIsolate}.
+   *
+   * Defaults to `false`. Phase 5 A/B on paper A2 eliminated delete-isolate
+   * splits and cut peak records ~83%, but end-to-end apply latency regressed
+   * (~+24% median) because treap segment updates outweighed avoided B-tree
+   * splits. Kept opt-in for further representation work; do not enable in
+   * production paths without new wall-clock evidence.
+   */
+  readonly experimentalSegmentedOrdinaryDeletes?: boolean;
 }
 
 /**

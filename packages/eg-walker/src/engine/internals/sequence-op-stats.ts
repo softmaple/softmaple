@@ -113,3 +113,18 @@ export const SEQUENCE_OP_AGGREGATE_CATEGORIES: ReadonlyArray<SequenceOpCategory>
     SequenceOpCategory.LeafSplit,
     SequenceOpCategory.PositionScan,
   ];
+
+/**
+ * Entry/cursor diagnostics excluded from {@link SEQUENCE_OP_AGGREGATE_CATEGORIES}.
+ * Call sites that count these must use `bumpDiagnostic` rather than `bump`, so
+ * the default (profiling-off) structural path stays Phase-6-cheap.
+ */
+export const isDiagnosticSequenceOpCategory = (
+  category: SequenceOpCategory,
+): boolean =>
+  category === SequenceOpCategory.LeafLocate ||
+  category === SequenceOpCategory.CursorHit ||
+  category === SequenceOpCategory.CursorMiss ||
+  category === SequenceOpCategory.FindByRecordIndex ||
+  category === SequenceOpCategory.WeightIndexLookup ||
+  category === SequenceOpCategory.WeightedNeighborScan;

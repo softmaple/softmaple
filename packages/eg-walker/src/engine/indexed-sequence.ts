@@ -243,21 +243,23 @@ export class IndexedSequence<T extends IndexedSequenceItem<T>> {
     target.weightedNeighborScan = stats.weightedNeighborScan;
   }
 
+  /**
+   * Count a structural sequence-tree step (contributes to
+   * {@link getStructuralOperationCount}). When profiling is off this is a
+   * bare counter increment plus one boolean check — matching Phase 6 cost.
+   */
   private bump(category: SequenceOpCategoryName, count = 1): void {
-    if (
-      category === SequenceOpCategory.CursorHit ||
-      category === SequenceOpCategory.CursorMiss ||
-      category === SequenceOpCategory.LeafLocate ||
-      category === SequenceOpCategory.FindByRecordIndex ||
-      category === SequenceOpCategory.WeightIndexLookup ||
-      category === SequenceOpCategory.WeightedNeighborScan
-    ) {
-      if (this.sequenceOpProfiling) {
-        this.mutableSequenceOpStats[category] += count;
-      }
-      return;
-    }
     this.structuralOperationCount += count;
+    if (this.sequenceOpProfiling) {
+      this.mutableSequenceOpStats[category] += count;
+    }
+  }
+
+  /**
+   * Count a diagnostic-only category (cursor / entry probes). Never affects
+   * the aggregate structural counter.
+   */
+  private bumpDiagnostic(category: SequenceOpCategoryName, count = 1): void {
     if (this.sequenceOpProfiling) {
       this.mutableSequenceOpStats[category] += count;
     }
@@ -1004,7 +1006,7 @@ export class IndexedSequence<T extends IndexedSequenceItem<T>> {
     kind: "prepare" | "anchor",
     nodePosition: number,
   ): number | null {
-    this.bump(SequenceOpCategory.WeightedNeighborScan);
+    this.bumpDiagnostic(SequenceOpCategory.WeightedNeighborScan);
     if (node.kind === "leaf") {
       for (let offset = start; offset < node.items.length; offset++) {
         this.bump(SequenceOpCategory.PositionScan);
@@ -1058,7 +1060,7 @@ export class IndexedSequence<T extends IndexedSequenceItem<T>> {
     kind: "prepare",
     nodePosition: number,
   ): number | null {
-    this.bump(SequenceOpCategory.WeightedNeighborScan);
+    this.bumpDiagnostic(SequenceOpCategory.WeightedNeighborScan);
     if (node.kind === "leaf") {
       for (
         let offset = Math.min(end, node.items.length) - 1;
@@ -1114,7 +1116,7 @@ export class IndexedSequence<T extends IndexedSequenceItem<T>> {
     kind: "prepare" | "anchor",
     nodePosition: number,
   ): number | null {
-    this.bump(SequenceOpCategory.WeightedNeighborScan);
+    this.bumpDiagnostic(SequenceOpCategory.WeightedNeighborScan);
     if (node.kind === "leaf") {
       for (let offset = 0; offset < node.items.length; offset++) {
         this.bump(SequenceOpCategory.PositionScan);
@@ -1141,7 +1143,7 @@ export class IndexedSequence<T extends IndexedSequenceItem<T>> {
     kind: "prepare",
     nodePosition: number,
   ): number | null {
-    this.bump(SequenceOpCategory.WeightedNeighborScan);
+    this.bumpDiagnostic(SequenceOpCategory.WeightedNeighborScan);
     if (node.kind === "leaf") {
       for (let offset = node.items.length - 1; offset >= 0; offset--) {
         this.bump(SequenceOpCategory.PositionScan);
@@ -1209,7 +1211,7 @@ export class IndexedSequence<T extends IndexedSequenceItem<T>> {
   private offsetInLeaf(leaf: LeafNode<T>, item: T): number {
     const items = leaf.items;
     for (let offset = 0; offset < items.length; offset++) {
-      this.bump(SequenceOpCategory.LeafLocate);
+      this.bumpDiagnostic(SequenceOpCategory.LeafLocate);
       if (items[offset] === item) {
         return offset;
       }
@@ -1241,10 +1243,10 @@ export class IndexedSequence<T extends IndexedSequenceItem<T>> {
       offset = items.length - 1;
     }
     if (offset < 0) {
-      this.bump(SequenceOpCategory.CursorMiss);
+      this.bumpDiagnostic(SequenceOpCategory.CursorMiss);
       offset = this.offsetInLeaf(leaf, item);
     } else {
-      this.bump(SequenceOpCategory.CursorHit);
+      this.bumpDiagnostic(SequenceOpCategory.CursorHit);
     }
     this.locatedLeaf = leaf;
     this.locatedOffset = offset;
@@ -1471,7 +1473,7 @@ export class IndexedSequence<T extends IndexedSequenceItem<T>> {
     readonly leaf: LeafNode<T>;
     readonly offset: number;
   } {
-    this.bump(SequenceOpCategory.FindByRecordIndex);
+    this.bumpDiagnostic(SequenceOpCategory.FindByRecordIndex);
     if (!this.root || index < 0 || index >= this.root.size) {
       throw new Error(`Index ${index} out of bounds`);
     }
@@ -1586,7 +1588,7 @@ export class IndexedSequence<T extends IndexedSequenceItem<T>> {
     allowEnd: boolean,
     kind: WeightKind,
   ): { readonly position: number; readonly offsetInRecord: number } {
-    this.bump(SequenceOpCategory.WeightIndexLookup);
+    this.bumpDiagnostic(SequenceOpCategory.WeightIndexLookup);
     if (index < 0) {
       throw new IndexOutOfRangeError(`Index ${index} out of bounds`);
     }

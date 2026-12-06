@@ -1,7 +1,8 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { EventGraph } from "../graph/event-graph";
 import { EgWalkerReplica } from "../core/replica";
 import { OPERATION_TYPE } from "../constants/operation-types";
+import { PersistentUtf16Rope } from "../text/persistent-utf16-rope";
 import type { GraphEvent, SerializedGraphInput } from "../types";
 
 describe("EgWalkerReplica - Edge cases and error handling", () => {
@@ -41,6 +42,69 @@ describe("EgWalkerReplica - Edge cases and error handling", () => {
     graph.addEvent = addEvent;
     expect(api.applyRemoteEvent(event).status).toBe("integrated");
     expect(api.getText()).toBe("test");
+  });
+
+  it("can retry a remote insert after the rope edit fails", () => {
+    const graph = new EventGraph();
+    const api = new EgWalkerReplica("local", "", graph);
+    const parent = api.insert(0, "a")!;
+    const event: GraphEvent = {
+      id: "peer:0",
+      parentVersion: new Set([parent.id]),
+      operation: { type: OPERATION_TYPE.INSERT, index: 1, text: "b" },
+      timestamp: 1,
+    };
+    const stats = api.getReplayStats();
+    const insert = vi.spyOn(PersistentUtf16Rope.prototype, "insert");
+    try {
+      insert.mockImplementationOnce(() => {
+        throw new RangeError("rope insert failed");
+      });
+      expect(() => api.applyRemoteEvent(event)).toThrow("rope insert failed");
+    } finally {
+      insert.mockRestore();
+    }
+    expect(graph.hasEvent(event.id)).toBe(false);
+    expect(graph.getSoleFrontierId()).toBe(parent.id);
+    expect(api.getReplayStats()).toEqual(stats);
+    expect(api.getText()).toBe("a");
+    expect(api.applyRemoteEvent(event).status).toBe("integrated");
+    expect(api.getText()).toBe("ab");
+  });
+
+  it("uses a transaction when the canonical remote append is overridden", () => {
+    const graph = new EventGraph();
+    const api = new EgWalkerReplica("local", "", graph);
+    graph.tryAppendRemoteCanonicalSingleton = () => {
+      throw new Error("unexpected canonical append");
+    };
+    const transaction = vi.spyOn(graph, "beginAppendTransaction");
+    expect(
+      api.applyRemoteEvent({
+        id: "peer:0",
+        parentVersion: new Set(),
+        operation: { type: OPERATION_TYPE.INSERT, index: 0, text: "a" },
+        timestamp: 1,
+      }).status,
+    ).toBe("integrated");
+    expect(transaction).toHaveBeenCalledOnce();
+    expect(api.getText()).toBe("a");
+  });
+
+  it("refreshes the local agent number when the graph replaces its table", () => {
+    const graph = new EventGraph();
+    const api = new EgWalkerReplica("local", "", graph);
+    const parent = api.insert(0, "a")!;
+    graph.clear();
+    graph.internReplicaAgent("peer");
+    graph.addEvent(parent);
+
+    const child = api.insert(1, "b")!;
+    expect(graph.getAllEvents().map((event) => event.id)).toEqual([
+      parent.id,
+      child.id,
+    ]);
+    expect(graph.hasEvent("peer:1")).toBe(false);
   });
 
   it("integrates the operation and parent set observed on the first read", () => {

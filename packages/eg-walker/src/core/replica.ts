@@ -143,6 +143,8 @@ import {
 } from "./causal-event-batch";
 
 const builtInAddEvent = EventGraph.prototype.addEvent;
+const builtInRemoteCanonicalAppend =
+  EventGraph.prototype.tryAppendRemoteCanonicalSingleton;
 
 type Utf16DocumentView = Pick<
   PersistentUtf16Rope,
@@ -574,6 +576,7 @@ export class EgWalkerReplica {
     null;
   private lastReplaySource: ReplaySource | null = null;
   private cachedLocalAgentGraph: EventGraph | null = null;
+  private cachedLocalAgentTable: EventGraph["agentTable"] | null = null;
   private cachedLocalAgent = -1;
   /**
    * Replica-lifetime high-water mark for the engine's
@@ -1110,11 +1113,16 @@ export class EgWalkerReplica {
     let eventId: EventId;
 
     if (isCanonicalLocal) {
+      const agentTable = graph.agentTable;
       localAgent = this.cachedLocalAgent;
-      if (this.cachedLocalAgentGraph !== graph) {
+      if (
+        this.cachedLocalAgentGraph !== graph ||
+        this.cachedLocalAgentTable !== agentTable
+      ) {
         localAgent = graph.internReplicaAgent(this.replicaId);
         this.cachedLocalAgent = localAgent;
         this.cachedLocalAgentGraph = graph;
+        this.cachedLocalAgentTable = agentTable;
       }
 
       while (true) {
@@ -1261,11 +1269,17 @@ export class EgWalkerReplica {
       (remoteEvents?.pendingCount ?? 0) === 0 &&
       this.engine === null &&
       graph.addEvent === builtInAddEvent &&
+      graph.tryAppendRemoteCanonicalSingleton ===
+        builtInRemoteCanonicalAppend &&
       this.equalsCurrentVersion(event.parentVersion)
     ) {
       let validatedOperation: ExternalOperation | null;
+      let nextDocument: PersistentUtf16Rope | null = null;
       try {
         validatedOperation = this.validateLocalOperation(event.operation);
+        if (validatedOperation !== null) {
+          nextDocument = this.editedDocument(validatedOperation);
+        }
       } catch (error) {
         if (graph.hasEvent(event.id)) {
           assertMatchingDuplicate(graph.getEvent(event.id)!, event);
@@ -1305,8 +1319,9 @@ export class EgWalkerReplica {
       this.restoredSequenceRecords = null;
       this.restoredDeleteTargets = null;
       this.creditNewlyIntegrated(1);
-      if (validatedOperation !== null) {
-        this.applyPlainDocumentOperation(validatedOperation);
+      if (nextDocument !== null) {
+        this.documentBuffer = nextDocument;
+        this.documentCache = null;
       }
       if (graph.getFrontierSize() === 1) {
         const soleId = graph.getSoleFrontierId();
@@ -2641,19 +2656,14 @@ export class EgWalkerReplica {
     return versionsEqual(version, this.currentVersionBacking);
   }
 
+  private editedDocument(operation: ExternalOperation): PersistentUtf16Rope {
+    return operation.type === OPERATION_TYPE.INSERT
+      ? this.documentBuffer.insert(operation.index, operation.text)
+      : this.documentBuffer.delete(operation.index, operation.length);
+  }
+
   private applyPlainDocumentOperation(operation: ExternalOperation): void {
-    if (operation.type === OPERATION_TYPE.INSERT) {
-      this.documentBuffer = this.documentBuffer.insert(
-        operation.index,
-        operation.text,
-      );
-      this.documentCache = null;
-      return;
-    }
-    this.documentBuffer = this.documentBuffer.delete(
-      operation.index,
-      operation.length,
-    );
+    this.documentBuffer = this.editedDocument(operation);
     this.documentCache = null;
   }
 

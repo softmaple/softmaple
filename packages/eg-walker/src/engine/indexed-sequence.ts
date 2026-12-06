@@ -1511,11 +1511,16 @@ export class IndexedSequence<T extends IndexedSequenceItem<T>> {
    */
   private offsetInLeaf(leaf: LeafNode<T>, item: T): number {
     const items = leaf.items;
-    const hint = item.sequenceLeafOffset;
+    const hint = readLeafOffset(item);
     if (hint !== undefined && items[hint] === item) {
       this.bumpDiagnostic(SequenceOpCategory.LeafLocate);
       return hint;
     }
+    return this.scanLeafOffset(leaf, item);
+  }
+
+  private scanLeafOffset(leaf: LeafNode<T>, item: T): number {
+    const items = leaf.items;
     for (let offset = 0; offset < items.length; offset++) {
       this.bumpDiagnostic(SequenceOpCategory.LeafLocate);
       if (items[offset] === item) {
@@ -1533,7 +1538,7 @@ export class IndexedSequence<T extends IndexedSequenceItem<T>> {
   private locateInLeaf(leaf: LeafNode<T>, item: T): number {
     const items = leaf.items;
     let offset = -1;
-    const hint = item.sequenceLeafOffset;
+    const hint = readLeafOffset(item);
     if (hint !== undefined && items[hint] === item) {
       offset = hint;
     } else if (leaf === this.locatedLeaf) {
@@ -1552,9 +1557,11 @@ export class IndexedSequence<T extends IndexedSequenceItem<T>> {
     }
     if (offset < 0) {
       this.bumpDiagnostic(SequenceOpCategory.CursorMiss);
-      offset = this.offsetInLeaf(leaf, item);
+      offset = this.scanLeafOffset(leaf, item);
     } else {
-      cacheLeafOffset(item, offset);
+      if (offset !== hint) {
+        cacheLeafOffset(item, offset);
+      }
       this.bumpDiagnostic(SequenceOpCategory.CursorHit);
     }
     this.locatedLeaf = leaf;
@@ -2102,6 +2109,17 @@ const addPendingNodeWeightDelta = <T extends object>(
   node.pendingPrepareDelta += prepare;
   node.pendingEffectDelta += effect;
   node.pendingAnchorDelta += anchor;
+};
+
+/** Inspect only an item's own data field so optional accessors never run. */
+const readLeafOffset = <T extends IndexedSequenceItem<T>>(
+  item: T,
+): number | undefined => {
+  const hint: unknown = Object.getOwnPropertyDescriptor(
+    item,
+    "sequenceLeafOffset",
+  )?.value;
+  return typeof hint === "number" ? hint : undefined;
 };
 
 /** Cache the hint only on items that provide a writable offset field. */

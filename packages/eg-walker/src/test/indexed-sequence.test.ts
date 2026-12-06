@@ -50,7 +50,9 @@ describe("IndexedSequence", () => {
         Object.defineProperty(item, "sequenceLeafOffset", { value: 0 });
       } else if (index % 3 === 1) {
         Object.defineProperty(item, "sequenceLeafOffset", {
-          get: () => 0,
+          get: () => {
+            throw new Error("accessor offset");
+          },
           set: () => {
             throw new Error("read-only offset");
           },
@@ -76,6 +78,11 @@ describe("IndexedSequence", () => {
     ];
     expect(expected.map((item) => sequence.positionOf(item))).toEqual(
       expected.map((_, index) => index),
+    );
+    initial[1]!.effect = 0;
+    sequence.updateItems([initial[1]!]);
+    expect(sequence.effectIndexBeforePosition(expected.length)).toBe(
+      expected.length - 1,
     );
   });
 

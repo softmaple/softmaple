@@ -238,6 +238,7 @@ export class EgWalkerEngine {
     this.sequence,
     (itemId) => this.items.at(itemId),
     (item) => this.codec.eventIdOf(item),
+    (left, right) => this.graph.agentTable.compare(left, right),
   );
   private readonly recordSplitter = new RecordSplitter({
     sequence: this.sequence,
@@ -687,22 +688,38 @@ export class EgWalkerEngine {
         : null;
     this.textEditor = editor;
     try {
-      const localVersions = new Array<number>(events.length);
+      const inputLocalVersions = new Array<number>(events.length);
       for (let index = 0; index < events.length; index++) {
-        localVersions[index] =
+        inputLocalVersions[index] =
           firstLocalVersion === undefined
             ? this.requireLocalVersion(events[index]!.id)
             : firstLocalVersion + index;
+      }
+      const order = this.orderWarmBatchBranchPreserving(
+        inputLocalVersions,
+        firstLocalVersion,
+        graph,
+      );
+      let localVersions: ReadonlyArray<number> = inputLocalVersions;
+      let operationAt: (index: number) => ExternalOperation = (eventIndex) =>
+        events[eventIndex]!.operation;
+      if (order !== null) {
+        const orderedLocalVersions = new Array<number>(events.length);
+        for (let index = 0; index < events.length; index++) {
+          orderedLocalVersions[index] = inputLocalVersions[order[index]!]!;
+        }
+        localVersions = orderedLocalVersions;
+        operationAt = (eventIndex) => events[order[eventIndex]!]!.operation;
       }
       let index = 0;
       while (index < events.length) {
         const localVersion = localVersions[index]!;
         this.registerIncrementalEvent(localVersion);
-        this.processEvent(localVersion, events[index]!.operation, false);
+        this.processEvent(localVersion, operationAt(index), false);
         index++;
         const nextIndex = this.extendObjectInsertRun(
           localVersions,
-          (eventIndex) => events[eventIndex]!.operation,
+          operationAt,
           index,
           localVersion,
           graph,
@@ -720,6 +737,137 @@ export class EgWalkerEngine {
       this.resultingText = editor.finish();
     }
     return this.resultingText;
+  }
+
+  /**
+   * Reorder a warm concurrent batch into branch-preserving topological order
+   * so interleaved branches are walked one branch at a time instead of
+   * retreating and advancing across peers on every event. Returns `null` when
+   * the batch is already a single causal chain or too small to benefit.
+   */
+  private orderWarmBatchBranchPreserving(
+    localVersions: ReadonlyArray<number>,
+    firstLocalVersion: number | undefined,
+    graph: EventGraph,
+  ): Int32Array | null {
+    const count = localVersions.length;
+    if (count <= 2) {
+      return null;
+    }
+    const parents = this.parentScratch;
+    let i = 1;
+    for (; i < count; i++) {
+      parents.length = 0;
+      graph.forEachParentLocalVersion(localVersions[i]!, this.pushParent);
+      if (parents.length !== 1 || parents[0] !== localVersions[i - 1]) {
+        break;
+      }
+    }
+    if (i === count) {
+      return null;
+    }
+
+    let indexMap: Map<number, number> | null = null;
+    if (firstLocalVersion === undefined) {
+      indexMap = new Map<number, number>();
+      for (let i = 0; i < count; i++) {
+        indexMap.set(localVersions[i]!, i);
+      }
+    }
+    const base = firstLocalVersion ?? 0;
+    const end = base + count;
+    const inDegree = new Int32Array(count);
+    const childHead = new Int32Array(count);
+    childHead.fill(-1);
+    const childTarget: number[] = [];
+    const childNext: number[] = [];
+    const current = this.currentVersion;
+    let currentMatchIndex = -1;
+
+    for (let i = 0; i < count; i++) {
+      const lv = localVersions[i]!;
+      parents.length = 0;
+      graph.forEachParentLocalVersion(lv, this.pushParent);
+      const pLen = parents.length;
+      let batchParentCount = 0;
+      for (let k = 0; k < pLen; k++) {
+        const parentLv = parents[k]!;
+        const parentIdx =
+          indexMap === null
+            ? parentLv >= base && parentLv < end
+              ? parentLv - base
+              : -1
+            : (indexMap.get(parentLv) ?? -1);
+        if (parentIdx >= 0) {
+          batchParentCount++;
+          const edge = childTarget.length;
+          childTarget.push(i);
+          childNext.push(childHead[parentIdx]!);
+          childHead[parentIdx] = edge;
+        }
+      }
+      inDegree[i] = batchParentCount;
+      if (
+        batchParentCount === 0 &&
+        currentMatchIndex < 0 &&
+        localVersionsEqual(parents, current)
+      ) {
+        currentMatchIndex = i;
+      }
+    }
+
+    const stack: number[] = [];
+    for (let i = count - 1; i >= 0; i--) {
+      if (inDegree[i] === 0 && i !== currentMatchIndex) {
+        stack.push(i);
+      }
+    }
+    if (currentMatchIndex >= 0) {
+      stack.push(currentMatchIndex);
+    }
+
+    const order = new Int32Array(count);
+    let out = 0;
+    const readyChildren: number[] = [];
+    while (stack.length > 0) {
+      const u = stack.pop()!;
+      order[out++] = u;
+      readyChildren.length = 0;
+      for (let edge = childHead[u]!; edge >= 0; edge = childNext[edge]!) {
+        const v = childTarget[edge]!;
+        const remaining = inDegree[v]! - 1;
+        inDegree[v] = remaining;
+        if (remaining === 0) {
+          readyChildren.push(v);
+        }
+      }
+      if (readyChildren.length === 1) {
+        stack.push(readyChildren[0]!);
+      } else if (readyChildren.length > 1) {
+        const uLv = localVersions[u]!;
+        const uAgent = graph.agentAt(uLv);
+        const uNextSeq = uAgent >= 0 ? graph.sequenceAt(uLv) + 1 : -1;
+        let preferred = -1;
+        for (let k = 0; k < readyChildren.length; k++) {
+          const v = readyChildren[k]!;
+          if (
+            preferred < 0 &&
+            uAgent >= 0 &&
+            graph.agentAt(localVersions[v]!) === uAgent &&
+            graph.sequenceAt(localVersions[v]!) === uNextSeq
+          ) {
+            preferred = v;
+          } else {
+            stack.push(v);
+          }
+        }
+        if (preferred >= 0) {
+          stack.push(preferred);
+        }
+      }
+    }
+
+    return out === count ? order : null;
   }
 
   /** Check that a batch's events start at `firstLocalVersion`, in order. */
@@ -2379,6 +2527,7 @@ export class EgWalkerEngine {
       segmented: undefined,
       external: undefined,
       sequenceLeaf: null,
+      sequenceLeafOffset: -1,
       runNode: null,
     };
     this.fugueOrder.integrateAtKnownPosition(placeholder);

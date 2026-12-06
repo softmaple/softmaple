@@ -41,6 +41,19 @@ export class IndexOutOfRangeError extends Error {
 
 type WeightKind = "prepare" | "effect" | "anchor";
 
+export interface PrepareLanding<T extends object> {
+  position: number;
+  offsetInRecord: number;
+  item: T | undefined;
+  leaf: LeafNode<T> | null;
+  leafOffset: number;
+}
+
+export interface AnchorLanding<T extends object> {
+  position: number;
+  item: T | undefined;
+}
+
 type WeightOffsetResolver<T> = (
   item: T,
   visibleOffset: number,
@@ -397,20 +410,31 @@ export class IndexedSequence<T extends IndexedSequenceItem<T>> {
     const offsetInLeaf = this.offsetInLeaf(leaf, item);
     const weights = leaf.weights;
     let effectIndex = 0;
-    for (let offset = 0; offset < offsetInLeaf; offset++) {
-      this.bump(SequenceOpCategory.PositionScan);
-      effectIndex += weights[offset * WEIGHT_STRIDE + EFFECT_WEIGHT] ?? 0;
+    for (
+      let offset = 0, w = EFFECT_WEIGHT;
+      offset < offsetInLeaf;
+      offset++, w += WEIGHT_STRIDE
+    ) {
+      effectIndex += weights[w]!;
+    }
+    if (offsetInLeaf > 0) {
+      this.bump(SequenceOpCategory.PositionScan, offsetInLeaf);
     }
 
     let current: IndexedNode<T> = leaf;
+    let ancestorOps = 0;
     while (current.parent) {
-      this.bump(SequenceOpCategory.AncestorWalk);
       const parent: InternalNode<T> = current.parent;
-      for (let index = 0; index < current.childIndex; index++) {
-        this.bump(SequenceOpCategory.AncestorWalk);
-        effectIndex += parent.children[index]?.effectSum ?? 0;
+      const children = parent.children;
+      const limit = current.childIndex;
+      ancestorOps += 1 + limit;
+      for (let index = 0; index < limit; index++) {
+        effectIndex += children[index]!.effectSum;
       }
       current = parent;
+    }
+    if (ancestorOps > 0) {
+      this.bump(SequenceOpCategory.AncestorWalk, ancestorOps);
     }
     return effectIndex;
   }
@@ -432,20 +456,29 @@ export class IndexedSequence<T extends IndexedSequenceItem<T>> {
     const offsetInLeaf = this.offsetInLeaf(leaf, item);
     const weights = leaf.weights;
     let prepareIndex = 0;
-    for (let offset = 0; offset <= offsetInLeaf; offset++) {
-      this.bump(SequenceOpCategory.PositionScan);
-      prepareIndex += weights[offset * WEIGHT_STRIDE + PREPARE_WEIGHT] ?? 0;
+    for (
+      let offset = 0, w = PREPARE_WEIGHT;
+      offset <= offsetInLeaf;
+      offset++, w += WEIGHT_STRIDE
+    ) {
+      prepareIndex += weights[w]!;
     }
+    this.bump(SequenceOpCategory.PositionScan, offsetInLeaf + 1);
 
     let current: IndexedNode<T> = leaf;
+    let ancestorOps = 0;
     while (current.parent) {
-      this.bump(SequenceOpCategory.AncestorWalk);
       const parent: InternalNode<T> = current.parent;
-      for (let index = 0; index < current.childIndex; index++) {
-        this.bump(SequenceOpCategory.AncestorWalk);
-        prepareIndex += parent.children[index]?.prepareSum ?? 0;
+      const children = parent.children;
+      const limit = current.childIndex;
+      ancestorOps += 1 + limit;
+      for (let index = 0; index < limit; index++) {
+        prepareIndex += children[index]!.prepareSum;
       }
       current = parent;
+    }
+    if (ancestorOps > 0) {
+      this.bump(SequenceOpCategory.AncestorWalk, ancestorOps);
     }
     return prepareIndex;
   }
@@ -911,6 +944,273 @@ export class IndexedSequence<T extends IndexedSequenceItem<T>> {
   }
 
   /**
+   * Zero-allocation, prepare-specialized lookup that returns the landed item,
+   * leaf, and leaf offset alongside record position and in-record offset.
+   */
+  findPrepareLanding(
+    index: number,
+    allowEnd: boolean,
+    out: PrepareLanding<T>,
+  ): void {
+    this.bumpDiagnostic(SequenceOpCategory.WeightIndexLookup);
+    if (index < 0) {
+      throw new IndexOutOfRangeError(`Index ${index} out of bounds`);
+    }
+    const root = this.root;
+    if (!root) {
+      if (allowEnd && index === 0) {
+        out.position = 0;
+        out.offsetInRecord = 0;
+        out.item = undefined;
+        out.leaf = null;
+        out.leafOffset = 0;
+        return;
+      }
+      throw new IndexOutOfRangeError(`Index ${index} out of bounds`);
+    }
+
+    const total = root.prepareSum;
+    if (allowEnd && index === total) {
+      out.position = root.size;
+      out.offsetInRecord = 0;
+      out.item = undefined;
+      out.leaf = null;
+      out.leafOffset = 0;
+      return;
+    }
+    if (index >= total) {
+      throw new IndexOutOfRangeError(`Index ${index} out of bounds`);
+    }
+
+    let remaining = index;
+    let position = 0;
+    let node: IndexedNode<T> = root;
+    let rootToLeafOps = 0;
+
+    while (node.kind === "internal") {
+      const children = node.children;
+      const len = children.length;
+      let child: IndexedNode<T> | undefined;
+      for (let i = 0; i < len; i++) {
+        const candidate = children[i]!;
+        const childSum = candidate.prepareSum;
+        if (remaining < childSum) {
+          rootToLeafOps += i + 1;
+          child = candidate;
+          break;
+        }
+        remaining -= childSum;
+        position += candidate.size;
+      }
+      if (!child) {
+        this.bump(SequenceOpCategory.RootToLeaf, rootToLeafOps + len);
+        throw new Error(
+          `IndexedSequence aggregate inconsistency: weight prepare index ${index} resolved past all children`,
+        );
+      }
+      node = child;
+    }
+    if (rootToLeafOps > 0) {
+      this.bump(SequenceOpCategory.RootToLeaf, rootToLeafOps);
+    }
+
+    const items = node.items;
+    const weights = node.weights;
+    const len = items.length;
+    for (
+      let offset = 0, w = PREPARE_WEIGHT;
+      offset < len;
+      offset++, w += WEIGHT_STRIDE
+    ) {
+      const weight = weights[w]!;
+      if (remaining < weight) {
+        this.bump(SequenceOpCategory.PositionScan, offset + 1);
+        const item = items[offset];
+        if (item === undefined) {
+          throw new Error(
+            `IndexedSequence aggregate inconsistency: weight prepare index ${index} resolved to a missing leaf item`,
+          );
+        }
+        out.position = position + offset;
+        out.offsetInRecord = this.weightOffsetResolver(
+          item,
+          remaining,
+          "prepare",
+        );
+        out.item = item;
+        out.leaf = node;
+        out.leafOffset = offset;
+        return;
+      }
+      remaining -= weight;
+    }
+    if (len > 0) {
+      this.bump(SequenceOpCategory.PositionScan, len);
+    }
+    throw new Error(
+      `IndexedSequence aggregate inconsistency: weight prepare index ${index} resolved past leaf items`,
+    );
+  }
+
+  /**
+   * Find the first anchor-weighted item in the sequence without descending a
+   * second time to fetch the item.
+   */
+  findFirstAnchor(out: AnchorLanding<T>): boolean {
+    const root = this.root;
+    if (!root || root.anchorSum <= 0) {
+      out.position = -1;
+      out.item = undefined;
+      return false;
+    }
+    return this.descendFirstAnchor(root, 0, out);
+  }
+
+  /**
+   * Find the first anchor-weighted item at or after `(leaf, startOffset)`
+   * (whose global record index is `startPosition`), scanning the current leaf
+   * first and walking up only on a leaf miss.
+   */
+  findNextAnchorAfterLeaf(
+    leaf: LeafNode<T>,
+    startOffset: number,
+    startPosition: number,
+    out: AnchorLanding<T>,
+  ): boolean {
+    this.bumpDiagnostic(SequenceOpCategory.WeightedNeighborScan);
+    const items = leaf.items;
+    const weights = leaf.weights;
+    const len = items.length;
+    for (
+      let offset = startOffset, w = startOffset * WEIGHT_STRIDE + ANCHOR_WEIGHT;
+      offset < len;
+      offset++, w += WEIGHT_STRIDE
+    ) {
+      if (weights[w]! > 0) {
+        this.bump(SequenceOpCategory.PositionScan, offset - startOffset + 1);
+        out.position = startPosition + (offset - startOffset);
+        out.item = items[offset];
+        return true;
+      }
+    }
+    if (len > startOffset) {
+      this.bump(SequenceOpCategory.PositionScan, len - startOffset);
+    }
+    let pos = startPosition + (len - startOffset);
+    let node: IndexedNode<T> = leaf;
+    let rootToLeafOps = 0;
+    while (node.parent !== null) {
+      const parent: InternalNode<T> = node.parent;
+      const children = parent.children;
+      const childLen = children.length;
+      const firstSibling = node.childIndex + 1;
+      for (
+        let siblingIndex = firstSibling;
+        siblingIndex < childLen;
+        siblingIndex++
+      ) {
+        const sibling = children[siblingIndex]!;
+        if (sibling.anchorSum > 0) {
+          this.bump(
+            SequenceOpCategory.RootToLeaf,
+            rootToLeafOps + (siblingIndex - firstSibling + 1),
+          );
+          return this.descendFirstAnchor(sibling, pos, out);
+        }
+        pos += sibling.size;
+      }
+      rootToLeafOps += childLen - firstSibling;
+      node = parent;
+    }
+    if (rootToLeafOps > 0) {
+      this.bump(SequenceOpCategory.RootToLeaf, rootToLeafOps);
+    }
+    out.position = -1;
+    out.item = undefined;
+    return false;
+  }
+
+  /**
+   * Find the first anchor-weighted item strictly after `item` (at
+   * `itemPosition`), starting directly from `item.sequenceLeaf`.
+   */
+  findNextAnchorAfterItem(
+    item: T,
+    itemPosition: number,
+    out: AnchorLanding<T>,
+  ): boolean {
+    const leaf = this.leafOf(item);
+    if (leaf === null) {
+      out.position = -1;
+      out.item = undefined;
+      return false;
+    }
+    const offset = this.offsetInLeaf(leaf, item);
+    return this.findNextAnchorAfterLeaf(
+      leaf,
+      offset + 1,
+      itemPosition + 1,
+      out,
+    );
+  }
+
+  private descendFirstAnchor(
+    node: IndexedNode<T>,
+    nodePosition: number,
+    out: AnchorLanding<T>,
+  ): boolean {
+    this.bumpDiagnostic(SequenceOpCategory.WeightedNeighborScan);
+    let cur = node;
+    let pos = nodePosition;
+    let rootToLeafOps = 0;
+    while (cur.kind === "internal") {
+      const children = cur.children;
+      const len = children.length;
+      let next: IndexedNode<T> | undefined;
+      for (let i = 0; i < len; i++) {
+        const child = children[i]!;
+        if (child.anchorSum > 0) {
+          rootToLeafOps += i + 1;
+          next = child;
+          break;
+        }
+        pos += child.size;
+      }
+      if (next === undefined) {
+        this.bump(SequenceOpCategory.RootToLeaf, rootToLeafOps + len);
+        out.position = -1;
+        out.item = undefined;
+        return false;
+      }
+      cur = next;
+    }
+    if (rootToLeafOps > 0) {
+      this.bump(SequenceOpCategory.RootToLeaf, rootToLeafOps);
+    }
+    const items = cur.items;
+    const weights = cur.weights;
+    const len = items.length;
+    for (
+      let offset = 0, w = ANCHOR_WEIGHT;
+      offset < len;
+      offset++, w += WEIGHT_STRIDE
+    ) {
+      if (weights[w]! > 0) {
+        this.bump(SequenceOpCategory.PositionScan, offset + 1);
+        out.position = pos + offset;
+        out.item = items[offset];
+        return true;
+      }
+    }
+    if (len > 0) {
+      this.bump(SequenceOpCategory.PositionScan, len);
+    }
+    out.position = -1;
+    out.item = undefined;
+    return false;
+  }
+
+  /**
    * Non-throwing variant of {@link prepareIndexToPositionAndOffset}.
    *
    * Returns `undefined` when `index` falls outside the prepare-visible
@@ -1181,6 +1481,7 @@ export class IndexedSequence<T extends IndexedSequenceItem<T>> {
         const effect = this.effectWeight(item);
         const anchor = this.anchorWeight(item);
         item.sequenceLeaf = leaf;
+        cacheLeafOffset(item, leaf.items.length);
         leaf.items.push(item);
         leaf.weights.push(prepare, effect, anchor);
         leaf.size++;
@@ -1204,15 +1505,21 @@ export class IndexedSequence<T extends IndexedSequenceItem<T>> {
   }
 
   /**
-   * Offset of a resident item in its leaf. A leaf holds at most
-   * {@link LEAF_CAPACITY} items between operations, so scanning it is cheaper
-   * than updating the cached offset of every item an insert shifts.
+   * Offset of a resident item in its leaf, checking the cached
+   * {@link IndexedSequenceItem.sequenceLeafOffset} hint in O(1) before falling
+   * back to a scan of the leaf.
    */
   private offsetInLeaf(leaf: LeafNode<T>, item: T): number {
     const items = leaf.items;
+    const hint = item.sequenceLeafOffset;
+    if (hint !== undefined && items[hint] === item) {
+      this.bumpDiagnostic(SequenceOpCategory.LeafLocate);
+      return hint;
+    }
     for (let offset = 0; offset < items.length; offset++) {
       this.bumpDiagnostic(SequenceOpCategory.LeafLocate);
       if (items[offset] === item) {
+        cacheLeafOffset(item, offset);
         return offset;
       }
     }
@@ -1220,15 +1527,16 @@ export class IndexedSequence<T extends IndexedSequenceItem<T>> {
   }
 
   /**
-   * {@link offsetInLeaf}, trying the slot of the item located last and the
-   * slots next to it before scanning, and the ends of a different leaf,
-   * where a walk across leaves arrives. The result becomes the item located
-   * last.
+   * {@link offsetInLeaf}, checking the item's cached leaf offset and the
+   * cursor neighborhood in O(1) before scanning.
    */
   private locateInLeaf(leaf: LeafNode<T>, item: T): number {
     const items = leaf.items;
     let offset = -1;
-    if (leaf === this.locatedLeaf) {
+    const hint = item.sequenceLeafOffset;
+    if (hint !== undefined && items[hint] === item) {
+      offset = hint;
+    } else if (leaf === this.locatedLeaf) {
       const located = this.locatedOffset;
       if (items[located] === item) {
         offset = located;
@@ -1246,6 +1554,7 @@ export class IndexedSequence<T extends IndexedSequenceItem<T>> {
       this.bumpDiagnostic(SequenceOpCategory.CursorMiss);
       offset = this.offsetInLeaf(leaf, item);
     } else {
+      cacheLeafOffset(item, offset);
       this.bumpDiagnostic(SequenceOpCategory.CursorHit);
     }
     this.locatedLeaf = leaf;
@@ -1363,6 +1672,9 @@ export class IndexedSequence<T extends IndexedSequenceItem<T>> {
     }
 
     insertRange(leaf.items, offset, items);
+    for (let index = offset; index < leaf.items.length; index++) {
+      cacheLeafOffset(leaf.items[index]!, index);
+    }
     insertRange(leaf.weights, offset * WEIGHT_STRIDE, weights);
     this.propagateDelta(leaf, items.length, prepareSum, effectSum, anchorSum);
 
@@ -1392,7 +1704,9 @@ export class IndexedSequence<T extends IndexedSequenceItem<T>> {
       movedPrepareSum += movedWeights[base + PREPARE_WEIGHT] ?? 0;
       movedEffectSum += movedWeights[base + EFFECT_WEIGHT] ?? 0;
       movedAnchorSum += movedWeights[base + ANCHOR_WEIGHT] ?? 0;
-      movedItems[index]!.sequenceLeaf = sibling;
+      const moved = movedItems[index]!;
+      moved.sequenceLeaf = sibling;
+      cacheLeafOffset(moved, index);
     }
 
     leaf.size = leaf.items.length;
@@ -1790,6 +2104,16 @@ const addPendingNodeWeightDelta = <T extends object>(
   node.pendingAnchorDelta += anchor;
 };
 
+/** Cache the hint only on items that provide a writable offset field. */
+const cacheLeafOffset = <T extends IndexedSequenceItem<T>>(
+  item: T,
+  offset: number,
+): void => {
+  if (Object.getOwnPropertyDescriptor(item, "sequenceLeafOffset")?.writable) {
+    item.sequenceLeafOffset = offset;
+  }
+};
+
 /**
  * Insert one item and its weights at `offset`, shifting the later slots of
  * both leaf arrays right in place. Each array first grows at its end, in
@@ -1807,15 +2131,20 @@ const insertSlot = <T extends IndexedSequenceItem<T>>(
   const weights = leaf.weights;
   const length = items.length;
   item.sequenceLeaf = leaf;
+  cacheLeafOffset(item, offset);
   if (offset === length) {
     items.push(item);
     weights.push(prepare, effect, anchor);
     return;
   }
 
-  items.push(items[length - 1]!);
+  const last = items[length - 1]!;
+  cacheLeafOffset(last, length);
+  items.push(last);
   for (let slot = length - 1; slot > offset; slot--) {
-    items[slot] = items[slot - 1]!;
+    const shifted = items[slot - 1]!;
+    cacheLeafOffset(shifted, slot);
+    items[slot] = shifted;
   }
   items[offset] = item;
 

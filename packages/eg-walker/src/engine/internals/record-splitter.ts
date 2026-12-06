@@ -102,6 +102,14 @@ export class RecordSplitter {
     return position + 1;
   }
 
+  /**
+   * Split an already-located record in place for a concurrent insert landing
+   * strictly inside it (`0 < offsetInRecord < left.content.length`).
+   */
+  splitRecordItem(left: AugmentedCRDTItem, offsetInRecord: number): void {
+    this.splitRecord(left, offsetInRecord, RecordSplitReason.ConcurrentInsert);
+  }
+
   private splitRecord(
     left: AugmentedCRDTItem,
     offsetInRecord: number,
@@ -425,6 +433,7 @@ export class RecordSplitter {
           segmented: rightSegmented,
           external: undefined,
           sequenceLeaf: null,
+          sequenceLeafOffset: -1,
           runNode: null,
         },
         rightSegmented,
@@ -455,6 +464,7 @@ export class RecordSplitter {
               ? undefined
               : shiftExternalItemIds(left.external, offsetInRecord),
           sequenceLeaf: null,
+          sequenceLeafOffset: -1,
           runNode: null,
         },
         rightSegmented,
@@ -489,6 +499,7 @@ export class RecordSplitter {
         segmented: undefined,
         external: undefined,
         sequenceLeaf: null,
+        sequenceLeafOffset: -1,
         runNode: null,
       };
       rightPlaceholder.attachOwner(right);
@@ -510,6 +521,7 @@ export class RecordSplitter {
       segmented: undefined,
       external: undefined,
       sequenceLeaf: null,
+      sequenceLeafOffset: -1,
       runNode: null,
     };
   }

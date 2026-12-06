@@ -201,8 +201,14 @@ export class EventGraph {
   /**
    * Insertion ranks of the events with no known children, each mapped to
    * when it became a frontier event. Iteration follows that order.
+   *
+   * When the frontier holds a single event (the common sequential case),
+   * {@link soleFrontierRank} holds it inline and this map stays empty.
    */
   private readonly frontier: Map<number, number> = new Map();
+  private soleFrontierRank = -1;
+  private soleFrontierEntry = -1;
+  private soleFrontierId: EventId | null = null;
   private frontierEntryCount = 0;
   /**
    * The frontier's IDs in frontier order. Built on first use, then updated
@@ -316,6 +322,9 @@ export class EventGraph {
     // The events are gone, so their IDs cannot be resolved for the journal;
     // an open transaction cannot be rolled back across a clear anyway.
     this.frontier.clear();
+    this.soleFrontierRank = -1;
+    this.soleFrontierEntry = -1;
+    this.soleFrontierId = null;
     this.frontierIds?.clear();
     this.frontierJournal.length = 0;
     this.metadata = {};
@@ -382,6 +391,7 @@ export class EventGraph {
    * is put back in entry order, which only a failed append pays for.
    */
   private undoFrontierChanges(journalLength: number): void {
+    this.promoteSoleFrontier();
     const journal = this.frontierJournal;
     let restoredRank = false;
     for (let index = journal.length - 2; index >= journalLength; index -= 2) {
@@ -400,6 +410,7 @@ export class EventGraph {
     if (restoredRank) {
       this.reorderFrontierByEntry();
     }
+    this.demoteSoleFrontierIfSingle();
   }
 
   private reorderFrontierByEntry(): void {
@@ -446,7 +457,7 @@ export class EventGraph {
       return false;
     }
     return this.packedBase === null
-      ? this.frontier.size === 0
+      ? this.getFrontierSize() === 0
       : this.linearChain?.latest === this.packedBase;
   }
 
@@ -639,6 +650,116 @@ export class EventGraph {
     this.appendEvent(event);
   }
 
+  /** @internal Intern a replica ID in this graph's agent table for canonical appends. */
+  internReplicaAgent(replicaId: string): number {
+    return this.agents.intern(replicaId);
+  }
+
+  /** @internal Whether the canonical event `(agent, sequence)` is already in this graph. */
+  hasCanonicalEvent(
+    agent: number,
+    sequence: number,
+    replicaId: string,
+  ): boolean {
+    if (
+      this.packedBase !== null &&
+      this.packedBase.hasParsed(`${replicaId}:${sequence}`, agent, sequence)
+    ) {
+      return true;
+    }
+    return this.tail.ids.localVersionOfCanonical(agent, sequence) >= 0;
+  }
+
+  /**
+   * @internal Fast path for appending a canonical local event whose parent is
+   * either empty (`parentRank === -1`) or the sole frontier rank (`parentRank >= 0`).
+   * Skips string ID parsing, parent Set iteration, and frontier Map/Set churn.
+   */
+  appendCanonicalSingletonEvent(
+    id: EventId,
+    agent: number,
+    sequence: number,
+    parentRank: number,
+    operation: ExternalOperation,
+    timestamp: number,
+  ): number {
+    const parentRanks = this.parentRankScratch;
+    parentRanks.length = 0;
+    if (parentRank >= 0) {
+      parentRanks.push(parentRank);
+    }
+    let tailIndex: number;
+    try {
+      tailIndex = this.tail.append(
+        id,
+        agent,
+        sequence,
+        operation,
+        timestamp,
+        parentRanks,
+      );
+    } finally {
+      parentRanks.length = 0;
+    }
+    const insertionRank = (this.packedBase?.count ?? 0) + tailIndex;
+    if (parentRank >= 0) {
+      this.appendTailChildRank(parentRank, insertionRank);
+    }
+    if (
+      this.frontierIds === null &&
+      this.openAppendTransactions === 0 &&
+      (parentRank < 0
+        ? this.soleFrontierRank < 0 && this.frontier.size === 0
+        : this.soleFrontierRank === parentRank)
+    ) {
+      this.soleFrontierRank = insertionRank;
+      this.soleFrontierEntry = this.frontierEntryCount++;
+      this.soleFrontierId = id;
+    } else {
+      if (parentRank >= 0) {
+        this.deleteFrontierRank(parentRank);
+      }
+      this.addFrontierRank(insertionRank, id);
+    }
+    this.rememberAppended(id, insertionRank);
+    this.invalidateDerivedCaches();
+    return insertionRank;
+  }
+
+  /**
+   * Single-parse fast path for appending a canonical remote event whose sole
+   * parent is already known to be `parentRank` (or `-1` for an initial event).
+   *
+   * @internal Used by {@link EgWalkerReplica.applyRemoteEvent} on linear extensions.
+   */
+  tryAppendRemoteCanonicalSingleton(
+    id: EventId,
+    parentRank: number,
+    operation: ExternalOperation,
+    timestamp: number,
+  ): "appended" | "duplicate" | "fallback" {
+    const colonIndex = id.lastIndexOf(":");
+    const sequence = canonicalSequenceAfter(id, colonIndex);
+    if (sequence < 0) {
+      return "fallback";
+    }
+    const resolved = this.agents.resolvePrefix(id, colonIndex);
+    if (this.hasParsedEvent(id, resolved, sequence)) {
+      return "duplicate";
+    }
+    const agent =
+      resolved >= 0 ? resolved : this.agents.internPrefix(id, colonIndex);
+    this.appendCanonicalSingletonEvent(
+      id,
+      agent,
+      sequence,
+      parentRank,
+      operation,
+      timestamp,
+    );
+    return "appended";
+  }
+
   private appendEvent(event: GraphEvent): void {
     const id = event.id;
     // Parse the ID once: the duplicate check and the append use its agent
@@ -671,26 +792,50 @@ export class EventGraph {
         if (parentRank === undefined) {
           throw new MissingParentError(parentId);
         }
-        if (!parentRanks.includes(parentRank)) {
+        if (
+          parentRanks.length === 0 ||
+          (parentRanks.length === 1
+            ? parentRanks[0] !== parentRank
+            : !parentRanks.includes(parentRank))
+        ) {
           parentRanks.push(parentRank);
           parentIdList.push(parentId);
         }
       }
+      const internedAgent =
+        sequence < 0
+          ? CUSTOM_AGENT
+          : agent >= 0
+            ? agent
+            : this.agents.internPrefix(id, colonIndex);
       const tailIndex = this.tail.append(
         id,
-        sequence < 0 ? CUSTOM_AGENT : this.agents.internPrefix(id, colonIndex),
+        internedAgent,
         sequence,
         event.operation,
         event.timestamp,
         parentRanks,
       );
       const insertionRank = (this.packedBase?.count ?? 0) + tailIndex;
-      for (let index = 0; index < parentRanks.length; index++) {
-        const parentRank = parentRanks[index]!;
-        this.appendTailChildRank(parentRank, insertionRank);
-        this.deleteFrontierRank(parentRank, parentIdList[index]);
+      const parentCount = parentRanks.length;
+      if (
+        parentCount === 1 &&
+        this.frontierIds === null &&
+        this.openAppendTransactions === 0 &&
+        parentRanks[0] === this.soleFrontierRank
+      ) {
+        this.appendTailChildRank(parentRanks[0]!, insertionRank);
+        this.soleFrontierRank = insertionRank;
+        this.soleFrontierEntry = this.frontierEntryCount++;
+        this.soleFrontierId = id;
+      } else {
+        for (let index = 0; index < parentCount; index++) {
+          const parentRank = parentRanks[index]!;
+          this.appendTailChildRank(parentRank, insertionRank);
+          this.deleteFrontierRank(parentRank, parentIdList[index]);
+        }
+        this.addFrontierRank(insertionRank, id);
       }
-      this.addFrontierRank(insertionRank, id);
       this.rememberAppended(id, insertionRank);
     } finally {
       parentRanks.length = 0;
@@ -1133,6 +1278,9 @@ export class EventGraph {
    * Get the frontier version: events with no known children.
    */
   getFrontier(): Set<EventId> {
+    if (this.frontierIds === null && this.soleFrontierRank >= 0) {
+      return new Set([this.getSoleFrontierId()]);
+    }
     return new Set(this.frontierIdSet());
   }
 
@@ -1151,14 +1299,67 @@ export class EventGraph {
 
   /** Number of frontier events, without formatting their IDs. */
   getFrontierSize(): number {
-    return this.frontier.size;
+    return this.soleFrontierRank >= 0 ? 1 : this.frontier.size;
+  }
+
+  /**
+   * @internal Insertion rank of the sole frontier event, or `-1` when the
+   * frontier is empty or has more than one event.
+   */
+  getSoleFrontierRank(): number {
+    return this.soleFrontierRank;
+  }
+
+  /**
+   * @internal Event ID of the sole frontier event without materializing
+   * {@link frontierIds}. Call only when {@link getFrontierSize} is 1.
+   */
+  getSoleFrontierId(): EventId {
+    if (this.soleFrontierRank >= 0) {
+      if (this.soleFrontierId === null) {
+        this.soleFrontierId = this.requireEventIdAtInsertionRank(
+          this.soleFrontierRank,
+        );
+      }
+      return this.soleFrontierId;
+    }
+    if (this.frontier.size === 1) {
+      const rank = this.frontier.keys().next().value!;
+      return this.requireEventIdAtInsertionRank(rank);
+    }
+    throw new Error("Event graph frontier is not a singleton");
+  }
+
+  private promoteSoleFrontier(): void {
+    if (this.soleFrontierRank >= 0) {
+      this.frontier.set(this.soleFrontierRank, this.soleFrontierEntry);
+      this.soleFrontierRank = -1;
+      this.soleFrontierEntry = -1;
+      this.soleFrontierId = null;
+    }
+  }
+
+  private demoteSoleFrontierIfSingle(): void {
+    if (this.frontier.size === 1) {
+      const first = this.frontier.entries().next().value;
+      if (first !== undefined) {
+        this.soleFrontierRank = first[0];
+        this.soleFrontierEntry = first[1];
+        this.soleFrontierId = null;
+        this.frontier.clear();
+      }
+    }
   }
 
   private frontierIdSet(): Set<EventId> {
     if (this.frontierIds === null) {
       this.frontierIds = new Set();
-      for (const rank of this.frontier.keys()) {
-        this.frontierIds.add(this.requireEventIdAtInsertionRank(rank));
+      if (this.soleFrontierRank >= 0) {
+        this.frontierIds.add(this.getSoleFrontierId());
+      } else {
+        for (const rank of this.frontier.keys()) {
+          this.frontierIds.add(this.requireEventIdAtInsertionRank(rank));
+        }
       }
     }
     return this.frontierIds;
@@ -1166,9 +1367,17 @@ export class EventGraph {
 
   /** `id`, when given, is the event's ID, so it need not be formatted. */
   private addFrontierRank(rank: number, id?: EventId): void {
-    this.frontier.set(rank, this.frontierEntryCount++);
+    const entry = this.frontierEntryCount++;
     if (this.openAppendTransactions !== 0) {
       this.frontierJournal.push(rank, -1);
+    }
+    if (this.soleFrontierRank < 0 && this.frontier.size === 0) {
+      this.soleFrontierRank = rank;
+      this.soleFrontierEntry = entry;
+      this.soleFrontierId = id ?? null;
+    } else {
+      this.promoteSoleFrontier();
+      this.frontier.set(rank, entry);
     }
     this.frontierIds?.add(id ?? this.requireEventIdAtInsertionRank(rank));
   }
@@ -1178,6 +1387,26 @@ export class EventGraph {
    * first, so the stored ID is formatted only if the two differ.
    */
   private deleteFrontierRank(rank: number, id?: EventId): void {
+    if (this.soleFrontierRank >= 0) {
+      if (this.soleFrontierRank !== rank) {
+        return;
+      }
+      if (this.openAppendTransactions !== 0) {
+        this.frontierJournal.push(rank, this.soleFrontierEntry);
+      }
+      const cachedId = this.soleFrontierId;
+      this.soleFrontierRank = -1;
+      this.soleFrontierEntry = -1;
+      this.soleFrontierId = null;
+      const ids = this.frontierIds;
+      if (ids !== null) {
+        const candidate = id ?? cachedId;
+        if (candidate === null || !ids.delete(candidate)) {
+          ids.delete(this.requireEventIdAtInsertionRank(rank));
+        }
+      }
+      return;
+    }
     const entry = this.frontier.get(rank);
     if (entry === undefined) {
       return;
@@ -1190,9 +1419,25 @@ export class EventGraph {
     if (ids !== null && (id === undefined || !ids.delete(id))) {
       ids.delete(this.requireEventIdAtInsertionRank(rank));
     }
+    if (this.frontier.size === 1) {
+      this.demoteSoleFrontierIfSingle();
+    }
   }
 
   private clearFrontier(): void {
+    if (this.soleFrontierRank >= 0) {
+      if (this.openAppendTransactions !== 0) {
+        this.frontierJournal.push(
+          this.soleFrontierRank,
+          this.soleFrontierEntry,
+        );
+      }
+      this.soleFrontierRank = -1;
+      this.soleFrontierEntry = -1;
+      this.soleFrontierId = null;
+      this.frontierIds?.clear();
+      return;
+    }
     if (this.openAppendTransactions !== 0) {
       for (const [rank, entry] of this.frontier) {
         this.frontierJournal.push(rank, entry);
@@ -1208,6 +1453,9 @@ export class EventGraph {
    * @internal Hot receive paths compare an event's parents with the frontier.
    */
   isFrontier(version: ReadonlySet<EventId>): boolean {
+    if (this.soleFrontierRank >= 0) {
+      return version.size === 1 && version.has(this.getSoleFrontierId());
+    }
     if (version.size !== this.frontier.size) {
       return false;
     }
@@ -1240,19 +1488,55 @@ export class EventGraph {
         Array.from(this.getFrontier()),
       );
     }
-    const order = this.isExactLinearHistory()
+    const repacked = this.isExactLinearHistory()
       ? null
-      : (this.packedReplayBase()?.getEncodingOrderOffsets() ??
-        new Uint32Array(0));
+      : this.packedReplayBase();
+    const order = repacked === null ? null : repacked.getEncodingOrderOffsets();
     return encodeTopologicalColumnsBinary(
-      this.topologicalColumnSource(),
+      this.topologicalColumnSource(repacked),
       order,
       metadata,
       this.getFrontierLocalVersions(),
     );
   }
 
-  private topologicalColumnSource(): TopologicalColumnSource {
+  private topologicalColumnSource(
+    repacked: PackedEventGraphBase | null,
+  ): TopologicalColumnSource {
+    if (repacked !== null) {
+      const packedCount = this.packedBase?.count ?? 0;
+      const packedStringIds = this.packedBase?.hasCustomIds() ?? false;
+      const agents = this.agents;
+      return {
+        count: repacked.count,
+        idAt: (rank) => this.idAtLocalVersion(rank),
+        agentAt: (rank) => repacked.agentAt(rank),
+        agentName: (agent) => agents.nameOf(agent),
+        sequenceAt: (rank) => repacked.sequenceAt(rank),
+        useStringIdAt: (rank) => rank < packedCount && packedStringIds,
+        isInsertAt: (rank) => repacked.isInsertAt(rank),
+        operationIndexAt: (rank) => repacked.operationIndexAt(rank),
+        operationLengthAt: (rank) => repacked.operationLengthAt(rank),
+        insertedTextAt: (rank) => {
+          const start = repacked.insertStartAt(rank);
+          return repacked.sliceInsertedContent(
+            start,
+            start + repacked.operationLengthAt(rank),
+          );
+        },
+        timestampAt: (rank) => repacked.timestampAt(rank) ?? Number.NaN,
+        parentCountAt: (rank) => repacked.parentCountAt(rank),
+        parentRankAt: (rank, parentIndex) => {
+          const parent = repacked.parentOffsetAt(rank, parentIndex);
+          if (parent === undefined) {
+            throw new Error(
+              `Packed event ${rank} is missing parent ${parentIndex}`,
+            );
+          }
+          return parent;
+        },
+      };
+    }
     const packed = this.packedBase;
     const packedCount = packed?.count ?? 0;
     const tail = this.tail;
@@ -1315,6 +1599,9 @@ export class EventGraph {
   }
 
   getFrontierLocalVersions(): number[] {
+    if (this.soleFrontierRank >= 0) {
+      return [this.soleFrontierRank];
+    }
     return Array.from(this.frontier.keys());
   }
 

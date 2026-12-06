@@ -8,7 +8,10 @@ const LEAF_CAPACITY = 32;
 const MAX_INSERT_RUN = MARKERS_PER_NODE;
 const BRANCH_FACTOR = 32;
 
-const LOCATION_SLOT_STRIDE = 128;
+const LOCATION_SLOT_SHIFT = 7;
+const LOCATION_SLOT_STRIDE = 1 << LOCATION_SLOT_SHIFT;
+const LOCATION_SLOT_MASK = LOCATION_SLOT_STRIDE - 1;
+const MAX_LEAF_ID = 0xffff_ffff >>> LOCATION_SLOT_SHIFT;
 
 export const PACKED_EULER_BOUNDARY = {
   Start: 0,
@@ -88,8 +91,9 @@ export class PackedEulerRankIndex {
     // The synthetic root VISIT is an ordering sentinel, not a record.
     root.visitCount = 0;
     this.root = root;
+    const base = root.id * LOCATION_SLOT_STRIDE;
     for (let slot = 0; slot < MARKERS_PER_NODE; slot++) {
-      this.setLocation(root.markers[slot]!, root, slot);
+      this.locations[root.markers[slot]!] = base + slot;
     }
     return 0;
   }
@@ -135,17 +139,15 @@ export class PackedEulerRankIndex {
   ): number | undefined {
     this.assertAllocatedNode(targetNode);
     this.assertAllocatedNode(node);
-    const firstMarker = markerId(node, PACKED_EULER_BOUNDARY.Start);
+    const firstMarker = node * MARKERS_PER_NODE;
     this.assertMarkerRunAvailable(firstMarker, MARKERS_PER_NODE);
 
-    const target = this.requireLocation(markerId(targetNode, targetBoundary));
-    const rank = collectRank ? this.visitRankBefore(target) : undefined;
-    this.insertRun(
-      this.leafForLocation(target),
-      slotForLocation(target),
-      firstMarker,
-      MARKERS_PER_NODE,
-    );
+    const targetMarker = targetNode * MARKERS_PER_NODE + targetBoundary;
+    const location = this.requireLocation(targetMarker);
+    const leaf = this.leavesById[location >>> LOCATION_SLOT_SHIFT]!;
+    const slot = location & LOCATION_SLOT_MASK;
+    const rank = collectRank ? this.visitRankBeforeLeaf(leaf, slot) : undefined;
+    this.insertRun(leaf, slot, firstMarker, MARKERS_PER_NODE);
     return rank;
   }
 
@@ -166,15 +168,15 @@ export class PackedEulerRankIndex {
       throw new Error("Cannot split the synthetic Euler root");
     }
 
-    const rightStart = markerId(rightNode, PACKED_EULER_BOUNDARY.Start);
+    const rightStart = rightNode * MARKERS_PER_NODE;
     this.assertMarkerRunAvailable(rightStart, MARKERS_PER_NODE);
 
     const leftVisit = this.requireLocation(
-      markerId(leftNode, PACKED_EULER_BOUNDARY.Visit),
+      leftNode * MARKERS_PER_NODE + PACKED_EULER_BOUNDARY.Visit,
     );
     this.insertRun(
-      this.leafForLocation(leftVisit),
-      slotForLocation(leftVisit) + 1,
+      this.leavesById[leftVisit >>> LOCATION_SLOT_SHIFT]!,
+      (leftVisit & LOCATION_SLOT_MASK) + 1,
       rightStart,
       2,
     );
@@ -182,20 +184,24 @@ export class PackedEulerRankIndex {
     // The first insertion may split the leaf, so resolve END(left) again from
     // its stable numeric handle before inserting END(right).
     const leftEnd = this.requireLocation(
-      markerId(leftNode, PACKED_EULER_BOUNDARY.End),
+      leftNode * MARKERS_PER_NODE + PACKED_EULER_BOUNDARY.End,
     );
     this.insertRun(
-      this.leafForLocation(leftEnd),
-      slotForLocation(leftEnd),
-      markerId(rightNode, PACKED_EULER_BOUNDARY.End),
+      this.leavesById[leftEnd >>> LOCATION_SLOT_SHIFT]!,
+      leftEnd & LOCATION_SLOT_MASK,
+      rightStart + PACKED_EULER_BOUNDARY.End,
       1,
     );
   }
 
   rankOfVisit(node: PackedEulerNodeHandle): number {
     this.assertAllocatedNode(node);
-    return this.visitRankBefore(
-      this.requireLocation(markerId(node, PACKED_EULER_BOUNDARY.Visit)),
+    const location = this.requireLocation(
+      node * MARKERS_PER_NODE + PACKED_EULER_BOUNDARY.Visit,
+    );
+    return this.visitRankBeforeLeaf(
+      this.leavesById[location >>> LOCATION_SLOT_SHIFT]!,
+      location & LOCATION_SLOT_MASK,
     );
   }
 
@@ -219,14 +225,20 @@ export class PackedEulerRankIndex {
   }
 
   private assertAllocatedNode(node: PackedEulerNodeHandle): void {
-    if (!Number.isInteger(node) || node < 0 || node >= this.nextNodeHandle) {
+    if (
+      ((node | 0) !== node && !Number.isInteger(node)) ||
+      node < 0 ||
+      node >= this.nextNodeHandle
+    ) {
       throw new Error(`Packed Euler node ${node} is unavailable`);
     }
   }
 
   private assertMarkerRunAvailable(firstMarker: number, count: number): void {
+    const locations = this.locations;
     for (let offset = 0; offset < count; offset++) {
-      if (this.leafIdFor(firstMarker + offset) !== 0) {
+      const loc = locations[firstMarker + offset];
+      if (loc !== undefined && loc >>> LOCATION_SLOT_SHIFT !== 0) {
         throw new Error(
           `Packed Euler marker ${firstMarker + offset} is in use`,
         );
@@ -235,10 +247,13 @@ export class PackedEulerRankIndex {
   }
 
   private requireLocation(marker: number): number {
-    const location = this.locations[marker] ?? 0;
-    const leafId = Math.floor(location / LOCATION_SLOT_STRIDE);
+    const location = this.locations[marker];
+    if (location === undefined) {
+      throw new Error(`Packed Euler marker ${marker} is unavailable`);
+    }
+    const leafId = location >>> LOCATION_SLOT_SHIFT;
     const leaf = this.leavesById[leafId];
-    const slot = slotForLocation(location);
+    const slot = location & LOCATION_SLOT_MASK;
     if (
       leafId === 0 ||
       leaf === undefined ||
@@ -250,42 +265,29 @@ export class PackedEulerRankIndex {
     return location;
   }
 
-  private leafForLocation(location: number): LeafNode {
-    const leafId = Math.floor(location / LOCATION_SLOT_STRIDE);
-    const leaf = this.leavesById[leafId];
-    if (leaf === undefined) {
-      throw new Error(`Packed Euler leaf ${leafId} is unavailable`);
-    }
-    return leaf;
-  }
-
-  private leafIdFor(marker: number): number {
-    return Math.floor((this.locations[marker] ?? 0) / LOCATION_SLOT_STRIDE);
-  }
-
-  private setLocation(marker: number, leaf: LeafNode, slot: number): void {
-    this.locations[marker] = leaf.id * LOCATION_SLOT_STRIDE + slot;
-  }
-
-  private visitRankBefore(location: number): number {
-    const leaf = this.leafForLocation(location);
-    const locationSlot = slotForLocation(location);
+  private visitRankBeforeLeaf(leaf: LeafNode, locationSlot: number): number {
+    const markers = leaf.markers;
     let rank = 0;
     for (let slot = 0; slot < locationSlot; slot++) {
-      this.structuralOperationCount++;
-      rank += markerVisitWeight(leaf.markers[slot]!);
+      const marker = markers[slot]!;
+      if (marker !== 1 && marker % 3 === 1) {
+        rank++;
+      }
     }
+    let structuralOps = locationSlot;
 
     let current: TreeNode = leaf;
     while (current.parent !== null) {
-      this.structuralOperationCount++;
       const parent: InternalNode = current.parent;
-      for (let index = 0; index < current.childIndex; index++) {
-        this.structuralOperationCount++;
-        rank += parent.children[index]?.visitCount ?? 0;
+      const children = parent.children;
+      const limit = current.childIndex;
+      structuralOps += 1 + limit;
+      for (let index = 0; index < limit; index++) {
+        rank += children[index]!.visitCount;
       }
       current = parent;
     }
+    this.structuralOperationCount += structuralOps;
     return rank;
   }
 
@@ -295,71 +297,92 @@ export class PackedEulerRankIndex {
     firstMarker: number,
     count: number,
   ): void {
-    if (slot < 0 || slot > leaf.markers.length) {
+    const markers = leaf.markers;
+    const oldLength = markers.length;
+    if (slot < 0 || slot > oldLength) {
       throw new Error(`Packed Euler leaf slot ${slot} is out of bounds`);
     }
     if (count <= 0 || count > MAX_INSERT_RUN) {
       throw new Error(`Packed Euler marker run length ${count} is invalid`);
     }
-    this.structuralOperationCount++;
-    if (count === 3) {
-      leaf.markers.splice(
-        slot,
-        0,
-        firstMarker,
-        firstMarker + 1,
-        firstMarker + 2,
-      );
-    } else if (count === 2) {
-      leaf.markers.splice(slot, 0, firstMarker, firstMarker + 1);
-    } else {
-      leaf.markers.splice(slot, 0, firstMarker);
-    }
-    let visitDelta = 0;
-    for (let offset = 0; offset < count; offset++) {
-      const marker = firstMarker + offset;
-      visitDelta += markerVisitWeight(marker);
+    const newLength = oldLength + count;
+    const locations = this.locations;
+    const leafBase = leaf.id * LOCATION_SLOT_STRIDE;
+
+    // Shift suffix upward and update each shifted marker's encoded location
+    // in a single pass, avoiding Array.prototype.splice allocations.
+    markers.length = newLength;
+    for (let index = oldLength - 1; index >= slot; index--) {
+      const moved = markers[index]!;
+      const dest = index + count;
+      markers[dest] = moved;
+      locations[moved] = leafBase + dest;
     }
 
-    // Every marker at or after the insertion point either arrived or shifted.
-    // Updating a bounded leaf suffix keeps stable handles exact after each
-    // mutation without allocating per-marker location objects.
-    for (let index = slot; index < leaf.markers.length; index++) {
-      this.structuralOperationCount++;
-      this.setLocation(leaf.markers[index]!, leaf, index);
+    let visitDelta: number;
+    if (count === 3) {
+      markers[slot] = firstMarker;
+      markers[slot + 1] = firstMarker + 1;
+      markers[slot + 2] = firstMarker + 2;
+      locations[firstMarker] = leafBase + slot;
+      locations[firstMarker + 1] = leafBase + slot + 1;
+      locations[firstMarker + 2] = leafBase + slot + 2;
+      // A full 3-marker non-root run contains exactly one VISIT marker.
+      visitDelta = firstMarker === 0 ? 0 : 1;
+    } else if (count === 2) {
+      markers[slot] = firstMarker;
+      markers[slot + 1] = firstMarker + 1;
+      locations[firstMarker] = leafBase + slot;
+      locations[firstMarker + 1] = leafBase + slot + 1;
+      visitDelta =
+        markerVisitWeight(firstMarker) + markerVisitWeight(firstMarker + 1);
+    } else {
+      markers[slot] = firstMarker;
+      locations[firstMarker] = leafBase + slot;
+      visitDelta = markerVisitWeight(firstMarker);
     }
+
+    this.structuralOperationCount += 1 + (newLength - slot);
     this.propagateVisitDelta(leaf, visitDelta);
 
-    if (leaf.markers.length > LEAF_CAPACITY) {
+    if (newLength > LEAF_CAPACITY) {
       this.splitLeaf(leaf);
     }
   }
 
   private propagateVisitDelta(start: TreeNode, delta: number): void {
     let current: TreeNode | null = start;
+    let steps = 0;
     while (current !== null) {
-      this.structuralOperationCount++;
+      steps++;
       current.visitCount += delta;
       current = current.parent;
     }
+    this.structuralOperationCount += steps;
   }
 
   private splitLeaf(leaf: LeafNode): void {
-    this.structuralOperationCount++;
-    const oldLength = leaf.markers.length;
-    const midpoint = Math.ceil(oldLength / 2);
+    const markers = leaf.markers;
+    const oldLength = markers.length;
+    const midpoint = (oldLength + 1) >>> 1;
     const sibling = this.createLeaf();
     const movedLength = oldLength - midpoint;
+    const siblingMarkers = sibling.markers;
+    siblingMarkers.length = movedLength;
+    const locations = this.locations;
+    const siblingBase = sibling.id * LOCATION_SLOT_STRIDE;
 
     let movedVisitCount = 0;
     for (let offset = 0; offset < movedLength; offset++) {
-      this.structuralOperationCount++;
-      const marker = leaf.markers[midpoint + offset]!;
-      sibling.markers.push(marker);
-      movedVisitCount += markerVisitWeight(marker);
-      this.setLocation(marker, sibling, offset);
+      const marker = markers[midpoint + offset]!;
+      siblingMarkers[offset] = marker;
+      if (marker !== 1 && marker % 3 === 1) {
+        movedVisitCount++;
+      }
+      locations[marker] = siblingBase + offset;
     }
-    leaf.markers.length = midpoint;
+    this.structuralOperationCount += 1 + movedLength;
+    markers.length = midpoint;
     leaf.visitCount -= movedVisitCount;
     sibling.visitCount = movedVisitCount;
     this.insertSiblingAfter(leaf, sibling);
@@ -367,7 +390,7 @@ export class PackedEulerRankIndex {
 
   private splitInternal(node: InternalNode): void {
     this.structuralOperationCount++;
-    const midpoint = Math.ceil(node.children.length / 2);
+    const midpoint = (node.children.length + 1) >>> 1;
     const movedChildren = node.children.splice(midpoint);
     const sibling = createInternalNode(movedChildren);
     node.visitCount -= sibling.visitCount;
@@ -381,25 +404,30 @@ export class PackedEulerRankIndex {
       return;
     }
 
-    this.structuralOperationCount++;
+    const children = parent.children;
+    const oldLength = children.length;
     const insertionIndex = node.childIndex + 1;
-    parent.children.splice(insertionIndex, 0, sibling);
-    sibling.parent = parent;
-    for (let index = insertionIndex; index < parent.children.length; index++) {
-      this.structuralOperationCount++;
-      parent.children[index]!.childIndex = index;
+    children.length = oldLength + 1;
+    for (let index = oldLength - 1; index >= insertionIndex; index--) {
+      const shifted = children[index]!;
+      children[index + 1] = shifted;
+      shifted.childIndex = index + 1;
     }
+    children[insertionIndex] = sibling;
+    sibling.parent = parent;
+    sibling.childIndex = insertionIndex;
+    this.structuralOperationCount += 1 + (oldLength + 1 - insertionIndex);
 
     // The sibling contains weight moved out of `node`; parent totals do not
     // change. Cascading internal splits preserve that same invariant.
-    if (parent.children.length > BRANCH_FACTOR) {
+    if (children.length > BRANCH_FACTOR) {
       this.splitInternal(parent);
     }
   }
 
   private createLeaf(): LeafNode {
     const id = this.nextLeafId++;
-    if (id > MAX_MARKER_ID) {
+    if (id > MAX_LEAF_ID) {
       throw new Error("Packed Euler leaf capacity exceeded");
     }
     const leaf: LeafNode = {
@@ -454,6 +482,3 @@ const markerVisitWeight = (marker: number): number =>
   marker % MARKERS_PER_NODE === PACKED_EULER_BOUNDARY.Visit
     ? 1
     : 0;
-
-const slotForLocation = (location: number): number =>
-  location % LOCATION_SLOT_STRIDE;

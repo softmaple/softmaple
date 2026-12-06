@@ -443,29 +443,42 @@ export class EventIdRunIndex {
   }
 
   private runBefore(offset: number, limit: number): EventIdRun | undefined {
-    if (!Number.isSafeInteger(offset) || offset < 0 || offset >= limit) {
+    if (
+      ((offset | 0) !== offset && !Number.isSafeInteger(offset)) ||
+      offset < 0 ||
+      offset >= limit
+    ) {
       return undefined;
     }
     // Runs tile the offsets in order, so when every run holds one event
     // (each event from a different agent, or custom IDs) run `offset` is the
     // one containing `offset`.
-    if (this.runs.length === this.eventCount) {
-      return this.runs[offset];
+    const runs = this.runs;
+    if (runs.length === this.eventCount) {
+      return runs[offset];
     }
-    const hinted = this.runs[this.offsetRunHint];
+    const hint = this.offsetRunHint;
+    const hinted = runs[hint];
     if (hinted !== undefined && containsOffset(hinted, offset)) {
       return hinted;
     }
-    const next = this.runs[this.offsetRunHint + 1];
+    const next = runs[hint + 1];
     if (next !== undefined && containsOffset(next, offset)) {
-      this.offsetRunHint++;
+      this.offsetRunHint = hint + 1;
       return next;
     }
+    if (hint > 0) {
+      const prev = runs[hint - 1];
+      if (prev !== undefined && containsOffset(prev, offset)) {
+        this.offsetRunHint = hint - 1;
+        return prev;
+      }
+    }
     let low = 0;
-    let high = this.runs.length - 1;
+    let high = runs.length - 1;
     while (low <= high) {
       const middle = (low + high) >>> 1;
-      const run = this.runs[middle]!;
+      const run = runs[middle]!;
       if (offset < run.startEventOffset) {
         high = middle - 1;
       } else if (offset >= run.startEventOffset + run.length) {

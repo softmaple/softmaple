@@ -9,6 +9,22 @@ import {
 import { TransientUtf16RopeEditor } from "../text/transient-utf16-rope";
 
 describe("TransientUtf16RopeEditor", () => {
+  it("keeps a conservative pending surrogate flag until the buffer is frozen or emptied", () => {
+    const editor = new TransientUtf16RopeEditor(PersistentUtf16Rope.from(""));
+    editor.insert(0, "x🙂");
+    editor.delete(1, 2);
+    expect(editor.hasSurrogateCodeUnits).toBe(true);
+    editor.delete(0, 1);
+    expect(editor.hasSurrogateCodeUnits).toBe(false);
+
+    editor.insert(0, "🙂y");
+    editor.delete(0, 2);
+    expect(editor.finish().hasSurrogateCodeUnits).toBe(false);
+    expect(editor.hasSurrogateCodeUnits).toBe(false);
+    expect(editor.codeUnitAt(0)).toBe("y".charCodeAt(0));
+    expect(editor.codeUnitAt(1)).toBeUndefined();
+  });
+
   it("matches sequential UTF-16 string splices", () => {
     let expected = "a".repeat(7_000);
     const editor = new TransientUtf16RopeEditor(

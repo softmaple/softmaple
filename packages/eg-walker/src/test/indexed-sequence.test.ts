@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   IndexedSequence,
   type IndexedSequenceItem,
+  type PrepareLanding,
 } from "../engine/indexed-sequence";
 import { createPrng, unindexed } from "./test-helpers";
 
@@ -37,6 +38,86 @@ const visiblePositions = (
     .map(({ index }) => index);
 
 describe("IndexedSequence", () => {
+  it("locates sealed and read-only items across shifts and splits", () => {
+    const makeItem = (index: number): SequenceModelItem => {
+      const item = {
+        id: String(index),
+        prepare: 1,
+        effect: 1,
+        sequenceLeaf: null,
+      };
+      if (index % 3 === 0) {
+        Object.defineProperty(item, "sequenceLeafOffset", { value: 0 });
+      } else if (index % 3 === 1) {
+        Object.defineProperty(item, "sequenceLeafOffset", {
+          get: () => {
+            throw new Error("accessor offset");
+          },
+          set: () => {
+            throw new Error("read-only offset");
+          },
+        });
+      }
+      return Object.seal(item);
+    };
+    const initial = Array.from({ length: 31 }, (_, i) => makeItem(i));
+    const sequence = new IndexedSequence(prepareOf, effectOf, initial);
+    const tail = makeItem(31);
+    sequence.push(tail);
+    const inserted = [makeItem(32), makeItem(33)];
+    sequence.insertMany(1, inserted);
+    const range = Array.from({ length: 40 }, (_, i) => makeItem(i + 34));
+    expect(() => sequence.insertMany(-1, range)).toThrow(/out of bounds/);
+    expect(sequence.insertManyAfter(tail, range)).toBe(true);
+    const expected = [
+      initial[0]!,
+      ...inserted,
+      ...initial.slice(1),
+      tail,
+      ...range,
+    ];
+    expect(expected.map((item) => sequence.positionOf(item))).toEqual(
+      expected.map((_, index) => index),
+    );
+    initial[1]!.effect = 0;
+    sequence.updateItems([initial[1]!]);
+    expect(sequence.effectIndexBeforePosition(expected.length)).toBe(
+      expected.length - 1,
+    );
+  });
+
+  it("reuses landing outputs at record and empty-sequence boundaries", () => {
+    const item = modelItem("a", 1, 1);
+    const sequence = new IndexedSequence(prepareOf, effectOf, [item]);
+    const landing: PrepareLanding<SequenceModelItem> = {
+      item: undefined,
+      leaf: null,
+      position: 0,
+      leafOffset: 0,
+      offsetInRecord: 0,
+    };
+    sequence.findPrepareLanding(0, false, landing);
+    expect(landing.item).toBe(item);
+    sequence.findPrepareLanding(1, true, landing);
+    expect(landing).toMatchObject({ position: 1, item: undefined, leaf: null });
+    expect(() => sequence.findPrepareLanding(1, false, landing)).toThrow(
+      /out of bounds/,
+    );
+
+    sequence.findPrepareLanding(0, false, landing);
+    const anchor = { item: landing.item, position: landing.position };
+    sequence.clear();
+    expect(sequence.findNextAnchorAfterItem(item, 0, anchor)).toBe(false);
+    expect(anchor).toEqual({ item: undefined, position: -1 });
+    sequence.findPrepareLanding(0, true, landing);
+    expect(landing).toMatchObject({ position: 0, item: undefined, leaf: null });
+    for (const i of [0, -1]) {
+      expect(() => sequence.findPrepareLanding(i, false, landing)).toThrow(
+        /out of bounds/,
+      );
+    }
+  });
+
   it("maps prepare/effect indexes through the ranked B-tree sequence", () => {
     const items = [
       modelItem("a", 1, 1),

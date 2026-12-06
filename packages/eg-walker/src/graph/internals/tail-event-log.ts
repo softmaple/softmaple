@@ -694,10 +694,7 @@ export class TailEventLog implements PackedTailEvents {
     if (!this.wideLengths && !fitsUint32(length)) this.wideLengths = true;
     if (
       !this.wideTimestamps &&
-      (!Number.isInteger(timestamp) ||
-        timestamp < INT32_MIN ||
-        timestamp > INT32_MAX ||
-        Object.is(timestamp, -0))
+      ((timestamp | 0) !== timestamp || (timestamp === 0 && 1 / timestamp < 0))
     )
       this.wideTimestamps = true;
     this.indexes.append(index);
@@ -825,10 +822,7 @@ class ChunkedTextStore {
 }
 
 const fitsUint32 = (value: number): boolean =>
-  Number.isInteger(value) &&
-  value >= 0 &&
-  value <= UINT32_MAX &&
-  !Object.is(value, -0);
+  value >>> 0 === value && (value !== 0 || 1 / value > 0);
 
 const encodeList = (start: number): number => {
   const encoded = -2 - start;

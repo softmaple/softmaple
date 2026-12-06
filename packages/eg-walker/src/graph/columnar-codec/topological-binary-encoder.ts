@@ -1,5 +1,8 @@
 import { OPERATION_TYPE } from "../../constants/operation-types";
-import { assertWellFormedUtf16 } from "../../core/invariants";
+import {
+  assertWellFormedUtf16,
+  isWellFormedUtf16,
+} from "../../core/invariants";
 import type { EventId, GraphEvent } from "../../types";
 import { EventAlreadyExistsError } from "../event-graph-errors";
 import { EventIdRunIndex } from "../internals/event-id-run-index";
@@ -171,27 +174,79 @@ export const encodeTopologicalColumnsBinary = (
   if (order !== null && order.length !== count) {
     throw new Error("Topological order does not cover every event");
   }
-  const rankAt = (position: number): number =>
-    order === null ? position : order[position]!;
 
   // position + 1 of each visited rank; 0 while unvisited.
   const positionOf = new Uint32Array(count);
   const hasChild = new Uint8Array(count);
+  const isInsertColumn = new Uint8Array(count);
+  const isOverrideColumn = new Uint8Array(count);
+  const operationIndexes = new Float64Array(count);
+  const operationLengths = new Float64Array(count);
+  const timestamps = new Float64Array(count);
   const insertedParts: string[] = [];
   const ids = new Egw4IdRuns();
   let overrideCount = 0;
+  let previousRank = -1;
 
   for (let position = 0; position < count; position++) {
-    const rank = rankAt(position);
+    const rank = order === null ? position : order[position]!;
     if (positionOf[rank] !== 0) {
       throw new Error(`Duplicate event ID ${source.idAt(rank)}`);
     }
     const isInsert = source.isInsertAt(rank);
-    assertColumnEvent(source, rank, isInsert);
+    const timestamp = source.timestampAt(rank);
+    if ((timestamp | 0) !== timestamp && !Number.isSafeInteger(timestamp)) {
+      throw new Error(`Event ${source.idAt(rank)} has an invalid timestamp`);
+    }
+    const opIndex = source.operationIndexAt(rank);
+    if (
+      ((opIndex | 0) !== opIndex && !Number.isSafeInteger(opIndex)) ||
+      opIndex < 0
+    ) {
+      throw new Error(
+        `Event ${source.idAt(rank)} has an invalid operation index`,
+      );
+    }
+    let opLength: number;
+    if (isInsert) {
+      const text = source.insertedTextAt(rank);
+      const textLen = text.length;
+      if (
+        textLen === 1
+          ? (text.charCodeAt(0) & 0xf800) === 0xd800
+          : textLen > 1 && !isWellFormedUtf16(text)
+      ) {
+        assertWellFormedUtf16(text, `Event ${source.idAt(rank)} insert text`);
+      }
+      opLength = textLen;
+      insertedParts.push(text);
+      isInsertColumn[position] = 1;
+    } else {
+      opLength = source.operationLengthAt(rank);
+      if (
+        ((opLength | 0) !== opLength && !Number.isSafeInteger(opLength)) ||
+        opLength < 0
+      ) {
+        throw new Error(
+          `Event ${source.idAt(rank)} has an invalid delete length`,
+        );
+      }
+    }
+    const opEnd = opIndex + opLength;
+    if ((opEnd | 0) !== opEnd && !Number.isSafeInteger(opEnd)) {
+      throw operationEndError(source.idAt(rank));
+    }
+    operationIndexes[position] = opIndex;
+    operationLengths[position] = opLength;
+    timestamps[position] = timestamp;
 
     const parentCount = source.parentCountAt(rank);
+    let firstParentRank = -1;
     for (let parentIndex = 0; parentIndex < parentCount; parentIndex++) {
       const parentRank = source.parentRankAt(rank, parentIndex);
+      if (parentIndex === 0) {
+        firstParentRank = parentRank;
+      }
       if (positionOf[parentRank] === 0) {
         throw new Error(
           `Event ${source.idAt(rank)} is not in topological order: parent ${source.idAt(parentRank)} has not been encoded`,
@@ -201,13 +256,16 @@ export const encodeTopologicalColumnsBinary = (
     }
     positionOf[rank] = position + 1;
 
-    if (isInsert) {
-      insertedParts.push(source.insertedTextAt(rank));
-    }
-    if (!usesDefaultParentRank(source, rank, position, rankAt)) {
+    const isDefaultParent =
+      position === 0
+        ? parentCount === 0
+        : parentCount === 1 && firstParentRank === previousRank;
+    if (!isDefaultParent) {
+      isOverrideColumn[position] = 1;
       overrideCount++;
     }
     appendColumnId(ids, source, rank);
+    previousRank = rank;
   }
 
   const frontierIds = resolveFrontierRanks(
@@ -219,16 +277,25 @@ export const encodeTopologicalColumnsBinary = (
   const binary = encodeEgw4({
     columns: {
       count,
-      isInsertAt: (position) => source.isInsertAt(rankAt(position)),
-      operationIndexAt: (position) => source.operationIndexAt(rankAt(position)),
-      operationLengthAt: (position) =>
-        source.operationLengthAt(rankAt(position)),
-      timestampAt: (position) => source.timestampAt(rankAt(position)),
-      hasDefaultParentsAt: (position) =>
-        usesDefaultParentRank(source, rankAt(position), position, rankAt),
-      parentCountAt: (position) => source.parentCountAt(rankAt(position)),
+      isInsertAt: (position) => isInsertColumn[position] === 1,
+      operationIndexAt: (position) => operationIndexes[position]!,
+      operationLengthAt: (position) => operationLengths[position]!,
+      timestampAt: (position) => timestamps[position]!,
+      hasDefaultParentsAt: (position) => isOverrideColumn[position] === 0,
+      parentCountAt: (position) =>
+        source.parentCountAt(order === null ? position : order[position]!),
       parentPositionAt: (position, parentIndex) =>
-        positionOf[source.parentRankAt(rankAt(position), parentIndex)]! - 1,
+        positionOf[
+          source.parentRankAt(
+            order === null ? position : order[position]!,
+            parentIndex,
+          )
+        ]! - 1,
+      isInsertColumn,
+      operationIndexes,
+      operationLengths,
+      timestamps,
+      isOverrideColumn,
     },
     ids,
     overrideCount,
@@ -238,54 +305,9 @@ export const encodeTopologicalColumnsBinary = (
   return { binary, frontier: frontierIds };
 };
 
-const assertColumnEvent = (
-  source: TopologicalColumnSource,
-  rank: number,
-  isInsert: boolean,
-): void => {
-  if (!Number.isSafeInteger(source.timestampAt(rank))) {
-    throw new Error(`Event ${source.idAt(rank)} has an invalid timestamp`);
-  }
-  const index = source.operationIndexAt(rank);
-  if (!Number.isSafeInteger(index) || index < 0) {
-    throw new Error(
-      `Event ${source.idAt(rank)} has an invalid operation index`,
-    );
-  }
-  if (isInsert) {
-    assertWellFormedUtf16(
-      source.insertedTextAt(rank),
-      `Event ${source.idAt(rank)} insert text`,
-    );
-  } else {
-    const length = source.operationLengthAt(rank);
-    if (!Number.isSafeInteger(length) || length < 0) {
-      throw new Error(
-        `Event ${source.idAt(rank)} has an invalid delete length`,
-      );
-    }
-  }
-  if (!Number.isSafeInteger(index + source.operationLengthAt(rank))) {
-    throw operationEndError(source.idAt(rank));
-  }
-};
-
 /** EGW4 derives indexes inside a span from the previous event's end. */
 const operationEndError = (id: EventId): Error =>
   new Error(`Event ${id} operation ends beyond the safe integer range`);
-
-const usesDefaultParentRank = (
-  source: TopologicalColumnSource,
-  rank: number,
-  position: number,
-  rankAt: (position: number) => number,
-): boolean => {
-  const parentCount = source.parentCountAt(rank);
-  return position === 0
-    ? parentCount === 0
-    : parentCount === 1 &&
-        source.parentRankAt(rank, 0) === rankAt(position - 1);
-};
 
 const appendColumnId = (
   ids: Egw4IdRuns,

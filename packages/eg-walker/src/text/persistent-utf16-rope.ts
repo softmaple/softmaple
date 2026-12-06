@@ -35,13 +35,6 @@ interface DeleteResult {
   readonly hasUnderfilledLeaf: boolean;
 }
 
-interface Utf16NodeMetadata {
-  readonly firstCodeUnit: number | undefined;
-  readonly lastCodeUnit: number | undefined;
-  readonly hasSurrogateCodeUnits: boolean;
-  readonly hasSurrogatePairs: boolean;
-}
-
 export interface Utf16RopeInstrumentation {
   readonly nodeVisits: number;
   readonly nodeAllocations: number;
@@ -83,72 +76,95 @@ const isHighSurrogate = (codeUnit: number): boolean =>
 const isLowSurrogate = (codeUnit: number): boolean =>
   codeUnit >= 0xdc00 && codeUnit <= 0xdfff;
 
-const analyzeUtf16 = (text: string): Utf16NodeMetadata => {
+const createBmpLeaf = (
+  text: string,
+  firstCodeUnit?: number,
+  lastCodeUnit?: number,
+): LeafNode => {
+  counters.nodeAllocations++;
+  const length = text.length;
+  return {
+    kind: "leaf",
+    text,
+    length,
+    nodeCount: 1,
+    height: 0,
+    firstCodeUnit:
+      firstCodeUnit !== undefined
+        ? firstCodeUnit
+        : length === 0
+          ? undefined
+          : text.charCodeAt(0),
+    lastCodeUnit:
+      lastCodeUnit !== undefined
+        ? lastCodeUnit
+        : length === 0
+          ? undefined
+          : text.charCodeAt(length - 1),
+    hasSurrogateCodeUnits: false,
+    hasSurrogatePairs: false,
+  };
+};
+
+const leaf = (text: string, knownBmp: boolean = false): LeafNode => {
+  if (knownBmp) {
+    return createBmpLeaf(text);
+  }
+  counters.nodeAllocations++;
+  const length = text.length;
   let hasSurrogateCodeUnits = false;
   let hasSurrogatePairs = false;
   let previous = -1;
-  for (let index = 0; index < text.length; index++) {
+  for (let index = 0; index < length; index++) {
     const current = text.charCodeAt(index);
-    hasSurrogateCodeUnits ||=
-      isHighSurrogate(current) || isLowSurrogate(current);
-    hasSurrogatePairs ||= isHighSurrogate(previous) && isLowSurrogate(current);
+    if (current >= 0xd800 && current <= 0xdfff) {
+      hasSurrogateCodeUnits = true;
+      if (
+        previous >= 0xd800 &&
+        previous <= 0xdbff &&
+        current >= 0xdc00 &&
+        current <= 0xdfff
+      ) {
+        hasSurrogatePairs = true;
+      }
+    }
     previous = current;
   }
   return {
-    firstCodeUnit: text.length === 0 ? undefined : text.charCodeAt(0),
-    lastCodeUnit:
-      text.length === 0 ? undefined : text.charCodeAt(text.length - 1),
+    kind: "leaf",
+    text,
+    length,
+    nodeCount: 1,
+    height: 0,
+    firstCodeUnit: length === 0 ? undefined : text.charCodeAt(0),
+    lastCodeUnit: length === 0 ? undefined : text.charCodeAt(length - 1),
     hasSurrogateCodeUnits,
     hasSurrogatePairs,
   };
 };
 
-const bmpUtf16Metadata = (text: string): Utf16NodeMetadata => ({
-  firstCodeUnit: text.length === 0 ? undefined : text.charCodeAt(0),
-  lastCodeUnit:
-    text.length === 0 ? undefined : text.charCodeAt(text.length - 1),
-  hasSurrogateCodeUnits: false,
-  hasSurrogatePairs: false,
-});
-
 /** Cheap conservative signal used by replay to skip scalar-boundary lookups. */
 export const containsUtf16SurrogateCodeUnit = (text: string): boolean => {
   for (let index = 0; index < text.length; index++) {
     const codeUnit = text.charCodeAt(index);
-    if (isHighSurrogate(codeUnit) || isLowSurrogate(codeUnit)) {
+    if (codeUnit >= 0xd800 && codeUnit <= 0xdfff) {
       return true;
     }
   }
   return false;
 };
 
-const leaf = (
-  text: string,
-  utf16: Utf16NodeMetadata = analyzeUtf16(text),
-): LeafNode => {
-  counters.nodeAllocations++;
-  return Object.freeze({
-    kind: "leaf" as const,
-    text,
-    length: text.length,
-    nodeCount: 1 as const,
-    height: 0 as const,
-    ...utf16,
-  });
-};
+const EMPTY_LEAF = createBmpLeaf("");
 
-const EMPTY_LEAF = leaf("", bmpUtf16Metadata(""));
-
-const DELETED_WHOLE: DeleteResult = Object.freeze({
+const DELETED_WHOLE: DeleteResult = {
   node: null,
   hasUnderfilledLeaf: false,
-});
+};
 
 /**
- * Freeze a non-empty child array into a branch, computing `cumulativeEnds`
- * and the UTF-16 metadata in one pass. The branch keeps `children` itself
- * instead of copying it, so callers pass a freshly built array that nothing
- * else references.
+ * Wrap a freshly-built non-empty child array into a branch, computing
+ * `cumulativeEnds` and the UTF-16 metadata in one pass. Callers pass an array
+ * that nothing else references or mutates afterwards.
  */
 const branch = (children: RopeNode[]): BranchNode => {
   counters.nodeAllocations++;
@@ -158,19 +174,25 @@ const branch = (children: RopeNode[]): BranchNode => {
   let hasSurrogatePairs = false;
   let firstCodeUnit: number | undefined;
   let previousLastCodeUnit: number | undefined;
-  const cumulativeEnds = new Array<number>(children.length);
-  for (let index = 0; index < children.length; index++) {
+  const count = children.length;
+  const cumulativeEnds = new Array<number>(count);
+  for (let index = 0; index < count; index++) {
     const child = children[index]!;
     length += child.length;
     cumulativeEnds[index] = length;
     nodeCount += child.nodeCount;
-    hasSurrogateCodeUnits ||= child.hasSurrogateCodeUnits;
-    hasSurrogatePairs ||=
-      child.hasSurrogatePairs ||
-      (previousLastCodeUnit !== undefined &&
-        child.firstCodeUnit !== undefined &&
-        isHighSurrogate(previousLastCodeUnit) &&
-        isLowSurrogate(child.firstCodeUnit));
+    if (child.hasSurrogateCodeUnits) {
+      hasSurrogateCodeUnits = true;
+      if (
+        child.hasSurrogatePairs ||
+        (previousLastCodeUnit !== undefined &&
+          child.firstCodeUnit !== undefined &&
+          isHighSurrogate(previousLastCodeUnit) &&
+          isLowSurrogate(child.firstCodeUnit))
+      ) {
+        hasSurrogatePairs = true;
+      }
+    }
     if (firstCodeUnit === undefined && child.firstCodeUnit !== undefined) {
       firstCodeUnit = child.firstCodeUnit;
     }
@@ -178,10 +200,10 @@ const branch = (children: RopeNode[]): BranchNode => {
       previousLastCodeUnit = child.lastCodeUnit;
     }
   }
-  return Object.freeze({
-    kind: "branch" as const,
-    children: Object.freeze(children),
-    cumulativeEnds: Object.freeze(cumulativeEnds),
+  return {
+    kind: "branch",
+    children,
+    cumulativeEnds,
     length,
     nodeCount,
     height: children[0]!.height + 1,
@@ -189,7 +211,48 @@ const branch = (children: RopeNode[]): BranchNode => {
     lastCodeUnit: previousLastCodeUnit,
     hasSurrogateCodeUnits,
     hasSurrogatePairs,
-  });
+  };
+};
+
+/**
+ * Fast path for replacing a single child of a branch with another node of the
+ * same height (the common case for single-keystroke edits). Reuses unchanged
+ * prefix metadata and updates `cumulativeEnds` incrementally from `childIndex`.
+ */
+const replaceBranchChild = (
+  node: BranchNode,
+  childIndex: number,
+  replacement: RopeNode,
+): BranchNode => {
+  const oldChildren = node.children;
+  const oldChild = oldChildren[childIndex]!;
+  const count = oldChildren.length;
+  const children = oldChildren.slice();
+  children[childIndex] = replacement;
+  if (!node.hasSurrogateCodeUnits && !replacement.hasSurrogateCodeUnits) {
+    const deltaLength = replacement.length - oldChild.length;
+    const oldEnds = node.cumulativeEnds;
+    const cumulativeEnds = oldEnds.slice();
+    for (let index = childIndex; index < count; index++) {
+      cumulativeEnds[index] = oldEnds[index]! + deltaLength;
+    }
+    counters.nodeAllocations++;
+    return {
+      kind: "branch",
+      children,
+      cumulativeEnds,
+      length: node.length + deltaLength,
+      nodeCount: node.nodeCount + (replacement.nodeCount - oldChild.nodeCount),
+      height: node.height,
+      firstCodeUnit:
+        childIndex === 0 ? replacement.firstCodeUnit : node.firstCodeUnit,
+      lastCodeUnit:
+        childIndex === count - 1 ? replacement.lastCodeUnit : node.lastCodeUnit,
+      hasSurrogateCodeUnits: false,
+      hasSurrogatePairs: false,
+    };
+  }
+  return branch(children);
 };
 
 /**
@@ -356,8 +419,12 @@ export class PersistentUtf16Rope {
       return this;
     }
     counters.joins++;
-    const replacements = insertIntoNode(this.root, index, text);
-    return new PersistentUtf16Rope(buildFromSameHeightNodes(replacements));
+    const replacement = insertIntoNode(this.root, index, text);
+    return new PersistentUtf16Rope(
+      Array.isArray(replacement)
+        ? buildFromSameHeightNodes(replacement)
+        : replacement,
+    );
   }
 
   delete(index: number, length: number): PersistentUtf16Rope {
@@ -508,12 +575,12 @@ const chunkText = (text: string, knownBmp: boolean = false): LeafNode[] => {
   const count = Math.max(1, Math.ceil(text.length / UTF16_ROPE_TARGET_LEAF));
   const base = Math.floor(text.length / count);
   const extra = text.length % count;
-  const result: LeafNode[] = [];
+  const result = new Array<LeafNode>(count);
   let offset = 0;
   for (let index = 0; index < count; index++) {
     const size = base + (index < extra ? 1 : 0);
-    const chunk = text.slice(offset, offset + size);
-    result.push(leaf(chunk, knownBmp ? bmpUtf16Metadata(chunk) : undefined));
+    const chunk = count === 1 ? text : text.slice(offset, offset + size);
+    result[index] = leaf(chunk, knownBmp);
     offset += size;
   }
   return result;
@@ -523,15 +590,45 @@ const insertIntoNode = (
   node: RopeNode,
   index: number,
   text: string,
-): RopeNode[] => {
+): RopeNode | RopeNode[] => {
   counters.nodeVisits++;
   if (node.kind === "leaf") {
     const knownBmp =
       !node.hasSurrogateCodeUnits && !containsUtf16SurrogateCodeUnit(text);
-    return chunkText(
-      `${node.text.slice(0, index)}${text}${node.text.slice(index)}`,
-      knownBmp,
-    );
+    const totalLength = node.length + text.length;
+    if (knownBmp && totalLength <= UTF16_ROPE_TARGET_LEAF) {
+      if (index === node.length) {
+        return createBmpLeaf(
+          node.text + text,
+          node.length === 0 ? text.charCodeAt(0) : node.firstCodeUnit,
+          text.charCodeAt(text.length - 1),
+        );
+      }
+      if (index === 0) {
+        return createBmpLeaf(
+          text + node.text,
+          text.charCodeAt(0),
+          node.length === 0
+            ? text.charCodeAt(text.length - 1)
+            : node.lastCodeUnit,
+        );
+      }
+      return createBmpLeaf(
+        `${node.text.slice(0, index)}${text}${node.text.slice(index)}`,
+        node.firstCodeUnit,
+        node.lastCodeUnit,
+      );
+    }
+    const combined =
+      index === node.length
+        ? node.text + text
+        : index === 0
+          ? text + node.text
+          : `${node.text.slice(0, index)}${text}${node.text.slice(index)}`;
+    if (totalLength <= UTF16_ROPE_TARGET_LEAF) {
+      return leaf(combined, knownBmp);
+    }
+    return chunkText(combined, knownBmp);
   }
 
   const childIndex =
@@ -540,31 +637,27 @@ const insertIntoNode = (
       : lowerBound(node.cumulativeEnds, index + 1);
   const childStart =
     childIndex === 0 ? 0 : node.cumulativeEnds[childIndex - 1]!;
-  const replacements = insertIntoNode(
+  const replacement = insertIntoNode(
     node.children[childIndex]!,
     index - childStart,
     text,
   );
+  if (!Array.isArray(replacement)) {
+    return replaceBranchChild(node, childIndex, replacement);
+  }
   const children = spliceChildren(
     node.children,
     childIndex,
     childIndex + 1,
-    replacements,
+    replacement,
   );
   return children.length <= UTF16_ROPE_BRANCH_FACTOR
-    ? [branch(children)]
+    ? branch(children)
     : partitionLevel(children).map((group) => branch(group));
 };
 
 /**
  * Copy `children` with `[start, end)` replaced by `replacements`.
- *
- * Branch child arrays are frozen. In V8 (Node 22 and 24), copying a frozen
- * array with `slice()` is over 40 times slower than with `Array.from`, and
- * reading its elements in a loop is about 5 times slower than reading a plain
- * array's. A same-size replacement, the case for every edit that neither
- * splits nor removes a child, therefore copies with `Array.from` and stores
- * the replacements. Other edits fill a preallocated array of the exact size.
  */
 const spliceChildren = (
   children: ReadonlyArray<RopeNode>,
@@ -573,7 +666,7 @@ const spliceChildren = (
   replacements: ReadonlyArray<RopeNode>,
 ): RopeNode[] => {
   if (replacements.length === end - start) {
-    const spliced = Array.from(children);
+    const spliced = children.slice();
     for (let offset = 0; offset < replacements.length; offset++) {
       spliced[start + offset] = replacements[offset]!;
     }
@@ -586,8 +679,8 @@ const spliceChildren = (
   for (let index = 0; index < start; index++) {
     spliced[target++] = children[index]!;
   }
-  for (const replacement of replacements) {
-    spliced[target++] = replacement;
+  for (let index = 0; index < replacements.length; index++) {
+    spliced[target++] = replacements[index]!;
   }
   for (let index = end; index < children.length; index++) {
     spliced[target++] = children[index]!;
@@ -605,17 +698,19 @@ const deleteFromNode = (
     return DELETED_WHOLE;
   }
   if (node.kind === "leaf") {
-    const remaining = `${node.text.slice(0, Math.max(0, start))}${node.text.slice(Math.min(node.length, end))}`;
+    const clampedStart = start < 0 ? 0 : start;
+    const clampedEnd = end > node.length ? node.length : end;
+    const remaining =
+      clampedStart === 0
+        ? node.text.slice(clampedEnd)
+        : clampedEnd === node.length
+          ? node.text.slice(0, clampedStart)
+          : `${node.text.slice(0, clampedStart)}${node.text.slice(clampedEnd)}`;
     return {
       node:
         remaining.length === 0
           ? null
-          : leaf(
-              remaining,
-              node.hasSurrogateCodeUnits
-                ? undefined
-                : bmpUtf16Metadata(remaining),
-            ),
+          : leaf(remaining, !node.hasSurrogateCodeUnits),
       hasUnderfilledLeaf:
         remaining.length > 0 && remaining.length < UTF16_ROPE_MIN_LEAF,
     };
@@ -626,6 +721,12 @@ const deleteFromNode = (
   const first = lowerBound(node.cumulativeEnds, start + 1);
   const last = lowerBound(node.cumulativeEnds, end);
   const head = deleteFromChild(node, first, start, end);
+  if (first === last && head.node !== null) {
+    return {
+      node: replaceBranchChild(node, first, head.node),
+      hasUnderfilledLeaf: head.hasUnderfilledLeaf,
+    };
+  }
   const tail =
     last === first ? DELETED_WHOLE : deleteFromChild(node, last, start, end);
   const kept =
@@ -682,8 +783,10 @@ const rebalanceLeafContaining = (root: RopeNode, index: number): RopeNode => {
   const removed = collapseRoot(
     deleteFromNode(root, rangeStart, rangeEnd).node ?? EMPTY_LEAF,
   );
-  const replacements = insertIntoNode(removed, rangeStart, combined);
-  return buildFromSameHeightNodes(replacements);
+  const replacement = insertIntoNode(removed, rangeStart, combined);
+  return Array.isArray(replacement)
+    ? buildFromSameHeightNodes(replacement)
+    : replacement;
 };
 
 const locateLeaf = (
@@ -805,12 +908,7 @@ const collectSliceLeaves = (
       Math.min(node.length, end - nodeStart),
     );
     if (retained.length > 0) {
-      output.push(
-        leaf(
-          retained,
-          node.hasSurrogateCodeUnits ? undefined : bmpUtf16Metadata(retained),
-        ),
-      );
+      output.push(leaf(retained, !node.hasSurrogateCodeUnits));
     }
     return;
   }
@@ -859,8 +957,8 @@ const lowerBound = (values: ReadonlyArray<number>, target: number): number => {
   let low = 0;
   let high = values.length;
   while (low < high) {
-    const middle = Math.floor((low + high) / 2);
-    if ((values[middle] ?? 0) < target) {
+    const middle = (low + high) >>> 1;
+    if (values[middle]! < target) {
       low = middle + 1;
     } else {
       high = middle;

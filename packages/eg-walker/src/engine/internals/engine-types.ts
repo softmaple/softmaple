@@ -98,6 +98,8 @@ export interface AugmentedCRDTItem
   readonly external: ExternalItemIds | undefined;
   /** Leaf of the `IndexedSequence` that holds the item, or `null`. */
   sequenceLeaf: LeafNode<AugmentedCRDTItem> | null;
+  /** Last known offset of the item within `sequenceLeaf`, or `-1`. */
+  sequenceLeafOffset: number;
   /** Typed-run range node of the `EventItemIndex` that registered it. */
   runNode: RunItemNode | null;
 }

@@ -12,8 +12,8 @@ export class EngineEventSet {
   /** The events in the order they were added. */
   readonly order: number[] = [];
   private min = Number.POSITIVE_INFINITY;
-  private max = -1;
-  private members: Set<number> | null = null;
+  private contiguousMax = -1;
+  private sparse: Set<number> | null = null;
 
   get size(): number {
     return this.order.length;
@@ -22,28 +22,46 @@ export class EngineEventSet {
   clear(): void {
     this.order.length = 0;
     this.min = Number.POSITIVE_INFINITY;
-    this.max = -1;
-    this.members = null;
+    this.contiguousMax = -1;
+    this.sparse?.clear();
   }
 
   /** Add an event the set does not hold yet. */
   push(localVersion: number): void {
     this.order.push(localVersion);
-    if (localVersion < this.min) {
+    if (this.order.length === 1) {
       this.min = localVersion;
+      this.contiguousMax = localVersion;
+      return;
     }
-    if (localVersion > this.max) {
-      this.max = localVersion;
+    if (localVersion === this.contiguousMax + 1) {
+      this.contiguousMax = localVersion;
+      const sparse = this.sparse;
+      if (sparse !== null && sparse.size > 0) {
+        while (sparse.delete(this.contiguousMax + 1)) {
+          this.contiguousMax++;
+        }
+      }
+      return;
     }
-    this.members?.add(localVersion);
+    if (localVersion === this.min - 1) {
+      this.min = localVersion;
+      const sparse = this.sparse;
+      if (sparse !== null && sparse.size > 0) {
+        while (sparse.delete(this.min - 1)) {
+          this.min--;
+        }
+      }
+      return;
+    }
+    (this.sparse ??= new Set()).add(localVersion);
   }
 
   has(localVersion: number): boolean {
-    if (this.order.length === this.max - this.min + 1) {
-      return localVersion >= this.min && localVersion <= this.max;
+    if (localVersion >= this.min && localVersion <= this.contiguousMax) {
+      return true;
     }
-    this.members ??= new Set(this.order);
-    return this.members.has(localVersion);
+    return this.sparse !== null && this.sparse.has(localVersion);
   }
 
   /**
@@ -58,8 +76,8 @@ export class EngineEventSet {
     if (this.order.length === 0) {
       return false;
     }
-    if (this.order.length === this.max - this.min + 1) {
-      return start >= this.min && end - 1 <= this.max;
+    if (start >= this.min && end - 1 <= this.contiguousMax) {
+      return true;
     }
     for (let localVersion = start; localVersion < end; localVersion++) {
       if (!this.has(localVersion)) {

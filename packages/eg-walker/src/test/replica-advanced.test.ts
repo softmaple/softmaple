@@ -1,6 +1,8 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
+import { EventGraph } from "../graph/event-graph";
 import { EgWalkerReplica } from "../core/replica";
 import { OPERATION_TYPE } from "../constants/operation-types";
+import { PersistentUtf16Rope } from "../text/persistent-utf16-rope";
 import type { GraphEvent, SerializedGraphInput } from "../types";
 
 describe("EgWalkerReplica - Edge cases and error handling", () => {
@@ -19,27 +21,149 @@ describe("EgWalkerReplica - Edge cases and error handling", () => {
     api.eventGraph.addEvent = originalAddEvent;
   });
 
-  it("should propagate non-duplicate errors in applyRemoteEvent", () => {
-    const api = new EgWalkerReplica("r1");
-
+  it("rolls back a remote append that throws after writing", () => {
+    const graph = new EventGraph();
+    const api = new EgWalkerReplica("r1", "", graph);
     const event: GraphEvent = {
       id: "r2:0",
       parentVersion: new Set(),
       operation: { type: OPERATION_TYPE.INSERT, index: 0, text: "test" },
-      timestamp: Date.now(),
+      timestamp: 0,
+    };
+    const addEvent = graph.addEvent;
+    graph.addEvent = (input) => {
+      addEvent.call(graph, input);
+      throw new Error("append failed");
     };
 
-    // @ts-expect-error - swap eventGraph.addEvent for the failing branch
-    const originalAddEvent = api.eventGraph.addEvent.bind(api.eventGraph);
-    // @ts-expect-error - same
-    api.eventGraph.addEvent = () => {
-      throw new Error("Network error");
+    expect(() => api.applyRemoteEvent(event)).toThrow("append failed");
+    expect(graph.hasEvent(event.id)).toBe(false);
+    expect(api.getText()).toBe("");
+    graph.addEvent = addEvent;
+    expect(api.applyRemoteEvent(event).status).toBe("integrated");
+    expect(api.getText()).toBe("test");
+  });
+
+  it("can retry a remote insert after the rope edit fails", () => {
+    const graph = new EventGraph();
+    const api = new EgWalkerReplica("local", "", graph);
+    const parent = api.insert(0, "a")!;
+    const event: GraphEvent = {
+      id: "peer:0",
+      parentVersion: new Set([parent.id]),
+      operation: { type: OPERATION_TYPE.INSERT, index: 1, text: "b" },
+      timestamp: 1,
     };
+    const stats = api.getReplayStats();
+    const insert = vi.spyOn(PersistentUtf16Rope.prototype, "insert");
+    try {
+      insert.mockImplementationOnce(() => {
+        throw new RangeError("rope insert failed");
+      });
+      expect(() => api.applyRemoteEvent(event)).toThrow("rope insert failed");
+    } finally {
+      insert.mockRestore();
+    }
+    expect(graph.hasEvent(event.id)).toBe(false);
+    expect(graph.getSoleFrontierId()).toBe(parent.id);
+    expect(api.getReplayStats()).toEqual(stats);
+    expect(api.getText()).toBe("a");
+    expect(api.applyRemoteEvent(event).status).toBe("integrated");
+    expect(api.getText()).toBe("ab");
+  });
 
-    expect(() => api.applyRemoteEvent(event)).toThrow("Network error");
+  it("uses a transaction when the canonical remote append is overridden", () => {
+    const graph = new EventGraph();
+    const api = new EgWalkerReplica("local", "", graph);
+    graph.tryAppendRemoteCanonicalSingleton = () => {
+      throw new Error("unexpected canonical append");
+    };
+    const transaction = vi.spyOn(graph, "beginAppendTransaction");
+    expect(
+      api.applyRemoteEvent({
+        id: "peer:0",
+        parentVersion: new Set(),
+        operation: { type: OPERATION_TYPE.INSERT, index: 0, text: "a" },
+        timestamp: 1,
+      }).status,
+    ).toBe("integrated");
+    expect(transaction).toHaveBeenCalledOnce();
+    expect(api.getText()).toBe("a");
+  });
 
-    // @ts-expect-error - restore
-    api.eventGraph.addEvent = originalAddEvent;
+  it("refreshes the local agent number when the graph replaces its table", () => {
+    const graph = new EventGraph();
+    const api = new EgWalkerReplica("local", "", graph);
+    const parent = api.insert(0, "a")!;
+    graph.clear();
+    graph.internReplicaAgent("peer");
+    graph.addEvent(parent);
+
+    const child = api.insert(1, "b")!;
+    expect(graph.getAllEvents().map((event) => event.id)).toEqual([
+      parent.id,
+      child.id,
+    ]);
+    expect(graph.hasEvent("peer:1")).toBe(false);
+  });
+
+  it("integrates the operation and parent set observed on the first read", () => {
+    const api = new EgWalkerReplica("r1");
+    api.insert(0, "a");
+    const parents = new Set<string>();
+    let iterations = 0;
+    Object.defineProperty(parents, Symbol.iterator, {
+      value: function* () {
+        if (++iterations === 1) yield "r1:0";
+      },
+    });
+    let operationReads = 0;
+    const result = api.applyRemoteEvent({
+      id: "peer:0",
+      parentVersion: parents,
+      get operation() {
+        return {
+          type: OPERATION_TYPE.INSERT,
+          index: 1,
+          text: ++operationReads === 1 ? "b" : "c",
+        } as const;
+      },
+      timestamp: 1,
+    });
+    expect(result.status).toBe("integrated");
+    expect(api.getText()).toBe("ab");
+    expect(api.exportEventGraph()[1]).toMatchObject({
+      parentVersion: new Set(["r1:0"]),
+      operation: { text: "b" },
+    });
+    expect(iterations).toBe(1);
+    expect(operationReads).toBe(1);
+  });
+
+  it.each([
+    "peer:0",
+    "custom",
+  ])("checks duplicates of %s against the detached event", (id) => {
+    const api = new EgWalkerReplica("local");
+    const event = {
+      id,
+      timestamp: 1,
+      parentVersion: new Set<string>(),
+      operation: { type: OPERATION_TYPE.INSERT, text: "a", index: 0 },
+    } as const;
+    api.applyRemoteEvent(event);
+    const child = api.insert(1, "b")!;
+    for (const index of [0, 3]) {
+      expect(() =>
+        api.applyRemoteEvent({
+          ...event,
+          parentVersion: new Set([child.id]),
+          operation: { ...event.operation, index },
+        }),
+      ).toThrow(/conflicts with an existing ID/);
+    }
+    expect(api.exportEventGraph()).toHaveLength(2);
+    expect(api.getText()).toBe("ab");
   });
 
   it("should handle deserialize with eventGraph data", () => {

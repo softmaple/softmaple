@@ -67,16 +67,19 @@ export class FugueOrderIndex {
   private rebuilds = 0;
   /** Whether the index holds every record of the sequence, in its order. */
   private built = false;
+  private insertSuccessor: FugueNode | null = null;
 
   /**
    * @param itemAt resolves an item key.
    * @param eventIdOf formats the ID of an item's event. Siblings with equal
    * anchors are ordered by event ID; the ID is formatted only at such a tie.
+   * @param compareAgents compares two canonical agent numbers in replica-ID order.
    */
   constructor(
     private readonly sequence: IndexedSequence<AugmentedCRDTItem>,
     private readonly itemAt: (itemId: ItemKey) => AugmentedCRDTItem | undefined,
     private readonly eventIdOf: (item: AugmentedCRDTItem) => EventId,
+    private readonly compareAgents?: (left: number, right: number) => number,
   ) {
     this.reset();
   }
@@ -172,20 +175,23 @@ export class FugueOrderIndex {
     }
     const side: Side = isLeftChild ? "left" : "right";
     const node = createFugueNode(item, this.markerSequence.allocateNode());
-    const insertion = this.insertSibling(
+    this.insertSuccessor = null;
+    const newRoot = this.insertSibling(
       side === "left" ? parent.leftSiblings : parent.rightSiblings,
       node,
       side,
     );
+    const successor = this.insertSuccessor;
+    this.insertSuccessor = null;
     if (side === "left") {
-      parent.leftSiblings = insertion.root;
+      parent.leftSiblings = newRoot;
     } else {
-      parent.rightSiblings = insertion.root;
+      parent.rightSiblings = newRoot;
     }
 
-    const target = insertion.successor ?? parent;
+    const target = successor ?? parent;
     const targetBoundary: PackedEulerBoundary =
-      insertion.successor !== null
+      successor !== null
         ? PACKED_EULER_BOUNDARY.Start
         : side === "left"
           ? PACKED_EULER_BOUNDARY.Visit
@@ -351,26 +357,21 @@ export class FugueOrderIndex {
   }
 
   private insertSibling(
-    root: SiblingNode | null,
+    current: SiblingNode | null,
     value: FugueNode,
     side: Side,
-  ): { readonly root: SiblingNode; readonly successor: FugueNode | null } {
-    let successor: FugueNode | null = null;
-    const node = createSiblingNode(value);
-    const insert = (current: SiblingNode | null): SiblingNode => {
-      if (current === null) {
-        return node;
-      }
-      const comparison = this.compareSiblings(value, current.value, side);
-      if (comparison < 0) {
-        successor = current.value;
-        current.left = insert(current.left);
-      } else {
-        current.right = insert(current.right);
-      }
-      return this.rebalanceSibling(current);
-    };
-    return { root: insert(root), successor };
+  ): SiblingNode {
+    if (current === null) {
+      return createSiblingNode(value);
+    }
+    const comparison = this.compareSiblings(value, current.value, side);
+    if (comparison < 0) {
+      this.insertSuccessor = current.value;
+      current.left = this.insertSibling(current.left, value, side);
+    } else {
+      current.right = this.insertSibling(current.right, value, side);
+    }
+    return this.rebalanceSibling(current);
   }
 
   private rebalanceSibling(root: SiblingNode): SiblingNode {
@@ -401,22 +402,42 @@ export class FugueOrderIndex {
     side: Side,
   ): number {
     this.comparisons++;
+    const leftItem = left.item!;
+    const rightItem = right.item!;
     if (side === "right") {
-      const leftPlaceholder = left.item!.agent === PLACEHOLDER_AGENT;
-      const rightPlaceholder = right.item!.agent === PLACEHOLDER_AGENT;
+      const leftPlaceholder = leftItem.agent === PLACEHOLDER_AGENT;
+      const rightPlaceholder = rightItem.agent === PLACEHOLDER_AGENT;
       if (leftPlaceholder !== rightPlaceholder) {
         // A split placeholder is the untouched suffix of checkpoint/initial
         // text. New children anchored at the split boundary belong before
         // that suffix, so the continuation sorts last in the right region.
         return leftPlaceholder ? 1 : -1;
       }
-      const anchorComparison = this.compareRightAnchors(
-        left.item!.originRight,
-        right.item!.originRight,
-      );
-      if (anchorComparison !== 0) {
-        return anchorComparison;
+      if (leftItem.originRight !== rightItem.originRight) {
+        const anchorComparison = this.compareRightAnchors(
+          leftItem.originRight,
+          rightItem.originRight,
+        );
+        if (anchorComparison !== 0) {
+          return anchorComparison;
+        }
       }
+    }
+    const leftAgent = leftItem.agent;
+    const rightAgent = rightItem.agent;
+    if (
+      leftAgent >= 0 &&
+      rightAgent >= 0 &&
+      this.compareAgents !== undefined &&
+      leftItem.external === undefined &&
+      rightItem.external === undefined &&
+      (!leftItem.run || this.getSortKey(left).prefix !== null) &&
+      (!rightItem.run || this.getSortKey(right).prefix !== null)
+    ) {
+      if (leftAgent !== rightAgent) {
+        return this.compareAgents(leftAgent, rightAgent);
+      }
+      return leftItem.sequence - rightItem.sequence;
     }
     return compareEventIdSortKeys(
       this.getSortKey(left),

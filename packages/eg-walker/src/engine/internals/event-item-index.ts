@@ -23,6 +23,8 @@ export interface RunItemNode {
   nextStartSequence: number;
   left: RunItemNode | null;
   right: RunItemNode | null;
+  prev: RunItemNode | null;
+  next: RunItemNode | null;
 }
 
 /**
@@ -54,6 +56,8 @@ export class EventItemIndex {
    */
   private readonly fragmentOwners = new Map<ItemKey, number>();
   private runRootsByAgent: Array<RunItemNode | undefined> = [];
+  private runTailByAgent: Array<RunItemNode | undefined> = [];
+  private lastFoundByAgent: Array<RunItemNode | undefined> = [];
   /** Lifetime of the run treaps; {@link clear} starts a new one. */
   private epoch = nextRunIndexEpoch();
 
@@ -63,6 +67,8 @@ export class EventItemIndex {
     this.direct.clear();
     this.fragmentOwners.clear();
     this.runRootsByAgent = [];
+    this.runTailByAgent = [];
+    this.lastFoundByAgent = [];
     this.epoch = nextRunIndexEpoch();
   }
 
@@ -161,29 +167,52 @@ export class EventItemIndex {
       throw new Error(`Typed run ${item.id} exceeds the safe sequence range`);
     }
 
-    const root = this.runRootsByAgent[item.agent] ?? null;
-    const predecessor = findRunPredecessor(root, startSequence);
-    if (predecessor?.startSequence === startSequence) {
-      if (predecessor.item === item) {
-        this.assertRunEndBeforeSuccessor(predecessor, endSequence);
-        return;
-      }
-      throw new Error(`Duplicate typed-run start sequence ${startSequence}`);
-    }
+    const agent = item.agent;
+    const root = this.runRootsByAgent[agent] ?? null;
+    const tail = this.runTailByAgent[agent];
+    let predecessor: RunItemNode | null = null;
+    let successor: RunItemNode | null = null;
+
     if (
-      predecessor !== null &&
-      startSequence <
-        predecessor.startSequence + predecessor.item.content.length
+      tail !== undefined &&
+      startSequence >= tail.startSequence + tail.item.content.length
     ) {
-      throw new Error(
-        `Typed run ${item.id} overlaps ${predecessor.item.id} at sequence ${startSequence}`,
-      );
-    }
-    const successor = findRunSuccessor(root, startSequence);
-    if (successor !== null && endSequence > successor.startSequence) {
-      throw new Error(
-        `Typed run ${item.id} overlaps ${successor.item.id} at sequence ${successor.startSequence}`,
-      );
+      // Fast path: monotonically advancing run at the right spine of the treap.
+      predecessor = tail;
+    } else {
+      // Single-pass walk finds both predecessor (<= startSequence) and
+      // strict successor (> startSequence).
+      let cur = root;
+      while (cur !== null) {
+        if (cur.startSequence <= startSequence) {
+          predecessor = cur;
+          cur = cur.right;
+        } else {
+          successor = cur;
+          cur = cur.left;
+        }
+      }
+      if (predecessor?.startSequence === startSequence) {
+        if (predecessor.item === item) {
+          this.assertRunEndBeforeSuccessor(predecessor, endSequence);
+          return;
+        }
+        throw new Error(`Duplicate typed-run start sequence ${startSequence}`);
+      }
+      if (
+        predecessor !== null &&
+        startSequence <
+          predecessor.startSequence + predecessor.item.content.length
+      ) {
+        throw new Error(
+          `Typed run ${item.id} overlaps ${predecessor.item.id} at sequence ${startSequence}`,
+        );
+      }
+      if (successor !== null && endSequence > successor.startSequence) {
+        throw new Error(
+          `Typed run ${item.id} overlaps ${successor.item.id} at sequence ${successor.startSequence}`,
+        );
+      }
     }
 
     const node: RunItemNode = {
@@ -194,11 +223,19 @@ export class EventItemIndex {
       nextStartSequence: successor?.startSequence ?? Number.POSITIVE_INFINITY,
       left: null,
       right: null,
+      prev: predecessor,
+      next: successor,
     };
-    this.runRootsByAgent[item.agent] = insertRunNode(root, node);
+    this.runRootsByAgent[agent] = insertRunNode(root, node);
     item.runNode = node;
     if (predecessor !== null) {
       predecessor.nextStartSequence = node.startSequence;
+      predecessor.next = node;
+    }
+    if (successor !== null) {
+      successor.prev = node;
+    } else {
+      this.runTailByAgent[agent] = node;
     }
   }
 
@@ -236,8 +273,40 @@ export class EventItemIndex {
     agent: number,
     sequence: number,
   ): AugmentedCRDTItem | null {
+    const cached = this.lastFoundByAgent[agent];
+    if (cached !== undefined) {
+      const cachedStart = cached.startSequence;
+      if (sequence >= cachedStart) {
+        if (sequence < cachedStart + cached.item.content.length) {
+          return cached.item;
+        }
+        const next = cached.next;
+        if (
+          next !== null &&
+          sequence >= next.startSequence &&
+          sequence < next.startSequence + next.item.content.length
+        ) {
+          this.lastFoundByAgent[agent] = next;
+          return next.item;
+        }
+      } else {
+        const prev = cached.prev;
+        if (
+          prev !== null &&
+          sequence >= prev.startSequence &&
+          sequence < prev.startSequence + prev.item.content.length
+        ) {
+          this.lastFoundByAgent[agent] = prev;
+          return prev.item;
+        }
+      }
+    }
     const node = findRunNode(this.runRootsByAgent[agent] ?? null, sequence);
-    return node?.item ?? null;
+    if (node !== null) {
+      this.lastFoundByAgent[agent] = node;
+      return node.item;
+    }
+    return null;
   }
 }
 
@@ -262,40 +331,6 @@ const findRunNode = (
     return candidate;
   }
   return null;
-};
-
-const findRunPredecessor = (
-  root: RunItemNode | null,
-  sequence: number,
-): RunItemNode | null => {
-  let node = root;
-  let predecessor: RunItemNode | null = null;
-  while (node !== null) {
-    if (node.startSequence <= sequence) {
-      predecessor = node;
-      node = node.right;
-    } else {
-      node = node.left;
-    }
-  }
-  return predecessor;
-};
-
-const findRunSuccessor = (
-  root: RunItemNode | null,
-  startSequence: number,
-): RunItemNode | null => {
-  let node = root;
-  let successor: RunItemNode | null = null;
-  while (node !== null) {
-    if (node.startSequence > startSequence) {
-      successor = node;
-      node = node.left;
-    } else {
-      node = node.right;
-    }
-  }
-  return successor;
 };
 
 const insertRunNode = (

@@ -1,6 +1,10 @@
 import { OPERATION_TYPE } from "../../constants/operation-types";
 import type { EventId, ExternalOperation } from "../../types";
-import type { IndexedSequence } from "../indexed-sequence";
+import type {
+  AnchorLanding,
+  IndexedSequence,
+  PrepareLanding,
+} from "../indexed-sequence";
 import {
   CUSTOM_EVENT_AGENT,
   type AugmentedCRDTItem,
@@ -19,6 +23,19 @@ import {
 
 const NO_TRANSFORMED_OPERATIONS: ReadonlyArray<ExternalOperation> =
   Object.freeze([]);
+
+const insertPrepareLanding: PrepareLanding<AugmentedCRDTItem> = {
+  position: 0,
+  offsetInRecord: 0,
+  item: undefined,
+  leaf: null,
+  leafOffset: 0,
+};
+
+const insertAnchorLanding: AnchorLanding<AugmentedCRDTItem> = {
+  position: -1,
+  item: undefined,
+};
 
 export interface InsertHandlerDeps {
   readonly sequence: IndexedSequence<AugmentedCRDTItem>;
@@ -151,6 +168,7 @@ export const applyInsert = (
     return NO_TRANSFORMED_OPERATIONS;
   }
 
+  const canonical = agent >= 0;
   const useOracle = useLinearIntegrationOracle();
   const knownBoundary =
     !useOracle &&
@@ -159,7 +177,6 @@ export const applyInsert = (
     !knownTail.everDeleted &&
     !originLeftIndex.has(knownTail.id);
   let firstInsertPosition = -1;
-  let originLeftPosition: number | null = null;
   let originLeftRecord: AugmentedCRDTItem | undefined = knownBoundary
     ? (knownTail ?? undefined)
     : undefined;
@@ -169,78 +186,118 @@ export const applyInsert = (
   let conflictRegionEmpty = knownBoundary;
 
   if (!knownBoundary) {
-    const landing = sequence.prepareBoundaryToPositionAndOffset(operationIndex);
-    firstInsertPosition =
-      landing.offsetInRecord > 0
-        ? recordSplitter.splitRecordAt(landing.position, landing.offsetInRecord)
-        : landing.position;
-    // YATA-style origins are derived from the event's parent (prepare)
-    // version, not from whichever concurrent records happen to be sitting in
-    // the sequence right now.
-    originLeftPosition =
-      sequence.previousPrepareVisiblePosition(firstInsertPosition);
-    originLeftRecord =
-      originLeftPosition === null ? undefined : sequence.at(originLeftPosition);
-    originLeft = originLeftRecord?.id ?? null;
+    if (operationIndex === 0) {
+      if (sequence.prepareLength < 0) {
+        sequence.prepareBoundaryToPositionAndOffset(operationIndex);
+      }
+      firstInsertPosition = 0;
+      originLeftRecord = undefined;
+      originLeft = null;
+      if (sequence.findFirstAnchor(insertAnchorLanding)) {
+        const candidate = insertAnchorLanding.item;
+        if (candidate !== undefined && candidate.originLeft === null) {
+          originRightPosition = insertAnchorLanding.position;
+          originRight = candidate.id;
+        }
+      }
+      const rightBound = originRightPosition ?? sequence.length;
+      conflictRegionEmpty = rightBound === 0;
+    } else {
+      if (
+        !Number.isSafeInteger(operationIndex) ||
+        operationIndex < 0 ||
+        operationIndex > sequence.prepareLength
+      ) {
+        // Delegate out-of-range / non-integer errors to keep identical messages.
+        sequence.prepareBoundaryToPositionAndOffset(operationIndex);
+      }
+      sequence.findPrepareLanding(
+        operationIndex - 1,
+        false,
+        insertPrepareLanding,
+      );
+      const landedPosition = insertPrepareLanding.position;
+      const landedItem = insertPrepareLanding.item!;
+      const splitOffset = insertPrepareLanding.offsetInRecord + 1;
+      let didSplit = false;
+      if (splitOffset < landedItem.content.length) {
+        recordSplitter.splitRecordItem(landedItem, splitOffset);
+        didSplit = true;
+      }
+      firstInsertPosition = landedPosition + 1;
+      originLeftRecord = landedItem;
+      originLeft = landedItem.id;
 
-    // A prepare-deleted record still remains an ordering anchor. Start at the
-    // first anchor after origin-left instead of skipping zero-width records.
-    const anchorSearchStart = (originLeftPosition ?? -1) + 1;
-    const candidatePosition =
-      sequence.nextPrepareAnchorPosition(anchorSearchStart);
-    const candidate =
-      candidatePosition === null ? undefined : sequence.at(candidatePosition);
-    originRightPosition =
-      candidate !== undefined && candidate.originLeft === originLeft
-        ? candidatePosition
-        : null;
-    originRight = originRightPosition === null ? null : (candidate?.id ?? null);
+      // Fast path: check typed-run extension before searching for originRight,
+      // since an extendable run has originRight === null and no children.
+      if (
+        !didSplit &&
+        insertedText.length === 1 &&
+        canonical &&
+        landedItem.originRight === null &&
+        canExtendTypedRun(
+          landedItem,
+          agent,
+          eventSequence,
+          insertedText.length,
+          deps,
+          deps.allowSegmentedTypedRunExtension(),
+        )
+      ) {
+        const effectIndex = applyTypedRunExtension(
+          landedItem,
+          insertedText,
+          deps,
+          deferTextMaterialization,
+        );
+        if (tailResult !== undefined) {
+          tailResult.item = landedItem;
+        }
+        if (deferTextMaterialization) {
+          return NO_TRANSFORMED_OPERATIONS;
+        }
+        if (effectIndex === null) {
+          throw new Error(
+            "Typed-run extension did not produce an effect index",
+          );
+        }
+        return collectTransformedOperations
+          ? [
+              {
+                type: OPERATION_TYPE.INSERT,
+                index: effectIndex,
+                text: insertedText,
+              },
+            ]
+          : NO_TRANSFORMED_OPERATIONS;
+      }
 
-    // The YATA integration scan walks strictly between the two origins. When
-    // that interval is empty, the prepare landing is already final.
-    const leftBound = originLeftPosition ?? -1;
-    const rightBound = originRightPosition ?? sequence.length;
-    conflictRegionEmpty =
-      leftBound + 1 === firstInsertPosition &&
-      firstInsertPosition === rightBound;
-  }
+      const foundAnchor = didSplit
+        ? sequence.findNextAnchorAfterItem(
+            landedItem,
+            landedPosition,
+            insertAnchorLanding,
+          )
+        : sequence.findNextAnchorAfterLeaf(
+            insertPrepareLanding.leaf!,
+            insertPrepareLanding.leafOffset + 1,
+            firstInsertPosition,
+            insertAnchorLanding,
+          );
+      if (foundAnchor) {
+        const candidate = insertAnchorLanding.item;
+        if (candidate !== undefined && candidate.originLeft === originLeft) {
+          originRightPosition = insertAnchorLanding.position;
+          originRight = candidate.id;
+        }
+      }
 
-  // Section 3.4 "smaller" lever: typed-run coalescing.
-  //
-  // A single-character INSERT that lands right after a typed-run record
-  // from the same author, with the next sequence number, is appended to
-  // that record's content instead of allocating a new CRDT item. The
-  // columnar codec already groups events into id-runs by (replicaId,
-  // contiguous sequence) for wire encoding; mirroring that grouping in the
-  // ranked B-tree collapses one author's typing to one record per stretch
-  // of keystrokes instead of one per code unit, wherever in the document it
-  // happens. Split-on-demand carves the run when a concurrent insert or
-  // delete anchors inside it.
-  //
-  // The extension is exact. A typed run stands for a chain of one-character
-  // items in which each character after the first has the one before it as
-  // its left origin and the run's right origin as its right origin; a split
-  // gives the right half exactly those origins (RecordSplitter). The
-  // inserted character's own origins match them:
-  //
-  // - its left origin is the run's last character, since it lands at the
-  //   end of the run;
-  // - no record has the run as its left origin (canExtendTypedRun), so no
-  //   record is a sibling of the insert and its right origin is null, as
-  //   the run's must be;
-  // - its integration scan would stop at the first record after the run:
-  //   a record of the prepare view ends the scan, and a concurrent record
-  //   there has a left origin before the run. So it lands right after the
-  //   run whatever follows the run in the sequence.
-  const canonical = agent >= 0;
-  const landsAfterOriginLeft =
-    knownBoundary ||
-    (originLeftPosition !== null &&
-      originLeftPosition === firstInsertPosition - 1);
-  if (
+      const rightBound = originRightPosition ?? sequence.length;
+      conflictRegionEmpty = firstInsertPosition === rightBound;
+    }
+  } else if (
     insertedText.length === 1 &&
     canonical &&
-    landsAfterOriginLeft &&
     originLeftRecord !== undefined &&
     originLeftRecord.originRight === null &&
     canExtendTypedRun(
@@ -306,6 +363,7 @@ export const applyInsert = (
     segmented: undefined,
     external: undefined,
     sequenceLeaf: null,
+    sequenceLeafOffset: -1,
     runNode: null,
   };
   let firstPosition = firstInsertPosition;
@@ -328,6 +386,8 @@ export const applyInsert = (
         `Known insert boundary unavailable for event ${localVersion}`,
       );
     }
+  } else if (conflictRegionEmpty && originLeftRecord !== undefined) {
+    sequence.insertAfter(originLeftRecord, firstItem);
   } else {
     sequence.insert(firstPosition, firstItem);
   }

@@ -35,6 +35,8 @@ export interface SequenceTree {
 export interface IndexedSequenceItem<T extends object> {
   /** Leaf of the sequence that holds the item, or `null`. */
   sequenceLeaf: LeafNode<T> | null;
+  /** Last known offset inside {@link sequenceLeaf}; verified before use. */
+  sequenceLeafOffset?: number;
 }
 
 interface NodeBase<T extends object> {

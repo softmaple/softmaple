@@ -31,6 +31,12 @@ export interface Egw4EncodeColumns {
   parentCountAt(position: number): number;
   /** Position of a parent, in the event's parent order. */
   parentPositionAt(position: number, parentIndex: number): number;
+  /** Optional dense columns avoiding per-position callback overhead. */
+  readonly isInsertColumn?: Uint8Array;
+  readonly operationIndexes?: Float64Array;
+  readonly operationLengths?: Float64Array;
+  readonly timestamps?: Float64Array;
+  readonly isOverrideColumn?: Uint8Array;
 }
 
 export interface Egw4EncodeInput {
@@ -188,14 +194,36 @@ export const encodeEgw4 = (input: Egw4EncodeInput): Uint8Array => {
   writer.writeVarint(columns.count);
   input.ids.write(writer);
   writeParentOverrides(writer, columns, input.overrideCount);
-  writeUnsignedRuns(writer, columns.count, (position) =>
-    columns.operationLengthAt(position),
-  );
-  writeOperationSpans(writer, columns);
+  if (columns.operationLengths !== undefined) {
+    writeUnsignedRunsArray(writer, columns.count, columns.operationLengths);
+  } else {
+    writeUnsignedRuns(writer, columns.count, (position) =>
+      columns.operationLengthAt(position),
+    );
+  }
+  if (
+    columns.isInsertColumn !== undefined &&
+    columns.operationIndexes !== undefined &&
+    columns.operationLengths !== undefined
+  ) {
+    writeOperationSpansArrays(
+      writer,
+      columns.count,
+      columns.isInsertColumn,
+      columns.operationIndexes,
+      columns.operationLengths,
+    );
+  } else {
+    writeOperationSpans(writer, columns);
+  }
   writer.writeBytes(lz4.compress(encodeText(input.insertedText)));
-  writeDeltaSegments(writer, columns.count, (position) =>
-    columns.timestampAt(position),
-  );
+  if (columns.timestamps !== undefined) {
+    writeDeltaSegmentsArray(writer, columns.count, columns.timestamps);
+  } else {
+    writeDeltaSegments(writer, columns.count, (position) =>
+      columns.timestampAt(position),
+    );
+  }
   writer.writeString(JSON.stringify(input.metadata));
   writer.writeUint32LE(crc32(writer.view()));
   return writer.toUint8Array();
@@ -207,10 +235,16 @@ const writeParentOverrides = (
   overrideCount: number,
 ): void => {
   writer.writeVarint(overrideCount);
+  const count = columns.count;
+  const isOverride = columns.isOverrideColumn;
   let previous = -1;
   let written = 0;
-  for (let position = 0; position < columns.count; position++) {
-    if (columns.hasDefaultParentsAt(position)) {
+  for (let position = 0; position < count; position++) {
+    if (
+      isOverride !== undefined
+        ? isOverride[position] === 0
+        : columns.hasDefaultParentsAt(position)
+    ) {
       continue;
     }
     const parentCount = columns.parentCountAt(position);
@@ -278,6 +312,48 @@ const writeUnsignedRuns = (
     writer.writeVarint((literalEnd - position) * 2 + 1);
     for (let literal = position; literal < literalEnd; literal++) {
       writer.writeVarint(valueAt(literal));
+    }
+    position = literalEnd;
+  }
+};
+
+const writeUnsignedRunsArray = (
+  writer: BinaryWriter,
+  count: number,
+  values: Float64Array,
+): void => {
+  let position = 0;
+  while (position < count) {
+    const value = values[position]!;
+    let end = position + 1;
+    while (end < count && values[end] === value) {
+      end++;
+    }
+    if (end - position >= EGW4_MIN_REPEAT) {
+      writer.writeVarint((end - position) * 2);
+      writer.writeVarint(value);
+      position = end;
+      continue;
+    }
+    let literalEnd = end;
+    while (literalEnd < count) {
+      const next = values[literalEnd]!;
+      let repeatEnd = literalEnd + 1;
+      while (
+        repeatEnd < count &&
+        repeatEnd - literalEnd < EGW4_MIN_REPEAT &&
+        values[repeatEnd] === next
+      ) {
+        repeatEnd++;
+      }
+      if (repeatEnd - literalEnd >= EGW4_MIN_REPEAT) {
+        break;
+      }
+      literalEnd = repeatEnd;
+    }
+    writer.writeVarint((literalEnd - position) * 2 + 1);
+    for (let literal = position; literal < literalEnd; literal++) {
+      writer.writeVarint(values[literal]!);
     }
     position = literalEnd;
   }
@@ -354,6 +430,67 @@ const writeOperationSpans = (
   }
 };
 
+const writeOperationSpansArrays = (
+  writer: BinaryWriter,
+  count: number,
+  isInsert: Uint8Array,
+  indexes: Float64Array,
+  lengths: Float64Array,
+): void => {
+  let cursor = 0;
+  let position = 0;
+  while (position < count) {
+    const index = indexes[position]!;
+    const after = index + lengths[position]!;
+    let end = position + 1;
+    let kind: number;
+    let anchor: number;
+    let cursorAfter: number;
+    if (isInsert[position] === 1) {
+      kind = EGW4_SPAN.INSERT;
+      anchor = index;
+      cursorAfter = after;
+      while (
+        end < count &&
+        isInsert[end] === 1 &&
+        indexes[end] === cursorAfter
+      ) {
+        cursorAfter += lengths[end]!;
+        end++;
+      }
+    } else if (
+      end < count &&
+      isInsert[end] === 0 &&
+      indexes[end] !== index &&
+      indexes[end]! + lengths[end]! === index
+    ) {
+      kind = EGW4_SPAN.BACKSPACE;
+      anchor = after;
+      cursorAfter = indexes[end]!;
+      end++;
+      while (
+        end < count &&
+        isInsert[end] === 0 &&
+        indexes[end]! + lengths[end]! === cursorAfter
+      ) {
+        cursorAfter = indexes[end]!;
+        end++;
+      }
+    } else {
+      kind = EGW4_SPAN.DELETE;
+      anchor = index;
+      cursorAfter = index;
+      while (end < count && isInsert[end] === 0 && indexes[end] === index) {
+        end++;
+      }
+    }
+    writer.writeVarint((end - position) * 4 + kind);
+    writer.writeZigZagVarint(wrapAnchorDelta(anchor, cursor));
+    cursor = cursorAfter;
+    position = end;
+  }
+};
+
 /**
  * Write integers as delta segments: a first delta followed by values that
  * each add the current step, or a literal run of deltas.
@@ -405,6 +542,65 @@ const writeDeltaSegments = (
         step = segmentStep;
       }
       previous = valueAt(end - 1);
+      position = end;
+    } else {
+      if (literalStart < 0) {
+        literalStart = position;
+      }
+      previous = value;
+      position++;
+    }
+  }
+  flushLiteral(count);
+};
+
+const writeDeltaSegmentsArray = (
+  writer: BinaryWriter,
+  count: number,
+  values: Float64Array,
+): void => {
+  let previous = 0;
+  let step = 0;
+  let literalStart = -1;
+  const flushLiteral = (end: number): void => {
+    if (literalStart < 0) {
+      return;
+    }
+    writer.writeVarint((end - literalStart) * 4 + EGW4_SEGMENT.LITERAL);
+    let before = literalStart === 0 ? 0 : values[literalStart - 1]!;
+    for (let literal = literalStart; literal < end; literal++) {
+      const value = values[literal]!;
+      writer.writeZigZagVarint(value - before);
+      before = value;
+    }
+    literalStart = -1;
+  };
+
+  let position = 0;
+  while (position < count) {
+    const value = values[position]!;
+    let end = position + 1;
+    let segmentStep = step;
+    if (end < count) {
+      segmentStep = values[end]! - value;
+      end++;
+      while (end < count && values[end]! - values[end - 1]! === segmentStep) {
+        end++;
+      }
+    }
+    const length = end - position;
+    if (length >= 3 || (length === 2 && segmentStep === step)) {
+      flushLiteral(position);
+      const changed = segmentStep !== step;
+      writer.writeVarint(
+        length * 4 + (changed ? EGW4_SEGMENT.NEW_STEP : EGW4_SEGMENT.SAME_STEP),
+      );
+      writer.writeZigZagVarint(value - previous);
+      if (changed) {
+        writer.writeZigZagVarint(segmentStep);
+        step = segmentStep;
+      }
+      previous = values[end - 1]!;
       position = end;
     } else {
       if (literalStart < 0) {

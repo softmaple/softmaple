@@ -463,7 +463,20 @@ export class EgWalkerReplica {
    * later append, so a reader that needs this version after the graph changes
    * must copy it first.
    */
-  private currentVersion: Version = new Set();
+  private currentVersionBacking: Version = new Set();
+  /**
+   * Non-null when `currentVersionBacking` is a private mutable `Set` created by
+   * this replica and not shared with any snapshot, validator, or `EventGraph`
+   * frontier view. Singleton updates reuse it lazily in place.
+   */
+  private ownedCurrentVersion: Set<EventId> | null = null;
+  /** Non-null iff the current version contains solely this event ID. */
+  private soleCurrentVersionId: EventId | null = null;
+  /**
+   * True when `soleCurrentVersionId` has advanced ahead of
+   * `currentVersionBacking`; synced on demand by {@link currentVersion}.
+   */
+  private currentVersionDirty = false;
   private nextSequenceNumber = 0;
   private engine: EgWalkerEngine | null = null;
   /** Exact diagnostic view retained across an exceptional engine rebuild. */
@@ -558,6 +571,8 @@ export class EgWalkerReplica {
   private restoredDeleteTargets: ReadonlyArray<DeleteTargetRecord> | null =
     null;
   private lastReplaySource: ReplaySource | null = null;
+  private cachedLocalAgentGraph: EventGraph | null = null;
+  private cachedLocalAgent = -1;
   /**
    * Replica-lifetime high-water mark for the engine's
    * `sequenceRecordCount`. The engine's own peak is engine-scoped and
@@ -616,10 +631,12 @@ export class EgWalkerReplica {
     if (this.eventGraph) {
       this.remoteEvents = this.createRemoteEventBuffer(this.eventGraph);
     }
-    this.currentVersion =
-      options.currentVersion !== undefined
-        ? new Set(options.currentVersion)
-        : this.ensureEventGraph().getFrontierView();
+    if (options.currentVersion !== undefined) {
+      const initial = new Set(options.currentVersion);
+      this.setCurrentVersion(initial, initial);
+    } else {
+      this.setCurrentVersionFromGraphFrontier(this.ensureEventGraph());
+    }
     if (this.engine !== null) {
       // Native resume state is guaranteed only for forward continuation from
       // its captured frontier. A divergent suffix falls back to a retained
@@ -705,6 +722,11 @@ export class EgWalkerReplica {
    * change the parents selected for a later local operation.
    */
   getFrontier(): Version {
+    if (this.soleCurrentVersionId !== null) {
+      const frontier = new Set<EventId>();
+      frontier.add(this.soleCurrentVersionId);
+      return frontier;
+    }
     return new Set(this.currentVersion);
   }
 
@@ -1077,31 +1099,137 @@ export class EgWalkerReplica {
       return null;
     }
 
+    const graph = this.ensureEventGraph();
+    const isCanonicalLocal =
+      this.replicaId.length > 0 &&
+      graph.addEvent === EventGraph.prototype.addEvent;
+    let localAgent = -1;
+    let sequenceNumber = -1;
+    let eventId: EventId;
+
+    if (isCanonicalLocal) {
+      localAgent = this.cachedLocalAgent;
+      if (this.cachedLocalAgentGraph !== graph) {
+        localAgent = graph.internReplicaAgent(this.replicaId);
+        this.cachedLocalAgent = localAgent;
+        this.cachedLocalAgentGraph = graph;
+      }
+
+      while (true) {
+        sequenceNumber = this.nextSequenceNumber;
+        if (!Number.isSafeInteger(sequenceNumber) || sequenceNumber < 0) {
+          throw new RangeError(
+            `event ID sequence for ${this.replicaId} is exhausted`,
+          );
+        }
+        if (
+          !graph.hasCanonicalEvent(localAgent, sequenceNumber, this.replicaId)
+        ) {
+          if (sequenceNumber < Number.MAX_SAFE_INTEGER) {
+            this.nextSequenceNumber = sequenceNumber + 1;
+          }
+          break;
+        }
+        if (sequenceNumber === Number.MAX_SAFE_INTEGER) {
+          throw new RangeError(
+            `event ID sequence for ${this.replicaId} is exhausted`,
+          );
+        }
+        this.nextSequenceNumber = sequenceNumber + 1;
+      }
+      eventId = `${this.replicaId}:${sequenceNumber}`;
+    } else {
+      eventId = this.generateEventId();
+    }
+
+    const timestamp = Date.now();
+    const soleCurrentId = this.soleCurrentVersionId;
+    const soleFrontierRank = graph.getSoleFrontierRank();
+    let parentVersion: Set<EventId>;
+    let usedSingletonAppend = false;
+
+    if (
+      isCanonicalLocal &&
+      soleCurrentId === null &&
+      this.currentVersionBacking.size === 0 &&
+      graph.getFrontierSize() === 0
+    ) {
+      parentVersion = new Set<EventId>();
+      graph.appendCanonicalSingletonEvent(
+        eventId,
+        localAgent,
+        sequenceNumber,
+        -1,
+        validatedOperation,
+        timestamp,
+      );
+      usedSingletonAppend = true;
+    } else if (
+      isCanonicalLocal &&
+      soleFrontierRank >= 0 &&
+      (soleCurrentId !== null
+        ? soleCurrentId === graph.getSoleFrontierId()
+        : this.currentVersion.size === 1 &&
+          this.currentVersion.has(graph.getSoleFrontierId()))
+    ) {
+      const soleFrontierId = graph.getSoleFrontierId();
+      parentVersion = new Set<EventId>();
+      parentVersion.add(soleFrontierId);
+      graph.appendCanonicalSingletonEvent(
+        eventId,
+        localAgent,
+        sequenceNumber,
+        soleFrontierRank,
+        validatedOperation,
+        timestamp,
+      );
+      usedSingletonAppend = true;
+    } else {
+      parentVersion = new Set(this.currentVersion);
+    }
+
     const event: GraphEvent = {
-      id: this.generateEventId(),
+      id: eventId,
       operation: validatedOperation,
       // The current version can be the graph's live frontier, which this
       // append changes; the event keeps the parents it was created with.
-      parentVersion: new Set(this.currentVersion),
-      timestamp: Date.now(),
+      parentVersion,
+      timestamp,
     };
 
-    try {
-      this.ensureEventGraph().addEvent(event);
-    } catch (error) {
-      if (error instanceof EventAlreadyExistsError) {
-        return null;
+    if (!usedSingletonAppend) {
+      try {
+        graph.addEvent(event);
+      } catch (error) {
+        if (error instanceof EventAlreadyExistsError) {
+          return null;
+        }
+        throw error;
       }
-      throw error;
     }
 
-    if (this.shouldDeferLocalReplay()) {
+    if (this.engine === null) {
       this.creditNewlyIntegrated(1);
       this.applyPlainDocumentOperation(validatedOperation);
-      this.currentVersion = new Set([event.id]);
+      if (graph.getFrontierSize() === 1) {
+        const soleId = graph.getSoleFrontierId();
+        this.setSingletonCurrentVersion(soleId);
+        this.criticalCheckpoints.recordSingleton(
+          soleId,
+          this.documentBuffer,
+          graph.getEventCount(),
+        );
+      } else {
+        this.setCurrentVersion(graph.getFrontierView());
+      }
       this.restoredSequenceRecords = null;
       this.restoredDeleteTargets = null;
-      this.maybeAdvanceCheckpoint();
+      if (!this.deferLocalReplay) {
+        this.engineStatsOverride = null;
+        this.incrementalApplyCount++;
+        this.lastReplaySource = REPLAY_SOURCE.INCREMENTAL;
+        this.clearSupersededReplayCacheRefusal();
+      }
       return event;
     }
 
@@ -1124,25 +1252,146 @@ export class EgWalkerReplica {
    * paths where `operation` is `null`.
    */
   applyRemoteEvent(event: GraphEvent): ApplyRemoteEventResult {
-    const cloned = cloneRemoteEvent(event);
     const graph = this.ensureEventGraph();
+    if (
+      event !== null &&
+      typeof event === "object" &&
+      event.parentVersion !== null &&
+      typeof event.parentVersion === "object" &&
+      Object.getPrototypeOf(event.parentVersion) === Set.prototype &&
+      (this.remoteEvents?.pendingCount ?? 0) === 0
+    ) {
+      assertRemoteEventStructure(event);
+      assertRemoteEventWellFormed(event);
+      if (
+        this.engine === null &&
+        this.equalsCurrentVersion(event.parentVersion)
+      ) {
+        let validatedOperation: ExternalOperation | null;
+        try {
+          validatedOperation = this.validateLocalOperation(event.operation);
+        } catch (error) {
+          if (graph.hasEvent(event.id)) {
+            assertMatchingDuplicate(graph.getEvent(event.id)!, event);
+            return { status: APPLY_REMOTE_EVENT_STATUS.Duplicate };
+          }
+          throw error;
+        }
+
+        const soleCurrentId = this.soleCurrentVersionId;
+        const soleFrontierRank = graph.getSoleFrontierRank();
+        let appended = false;
+        if (
+          graph.addEvent === EventGraph.prototype.addEvent &&
+          (soleCurrentId !== null
+            ? soleFrontierRank >= 0 &&
+              graph.getSoleFrontierId() === soleCurrentId
+            : event.parentVersion.size === 0 && graph.getFrontierSize() === 0)
+        ) {
+          const result = graph.tryAppendRemoteCanonicalSingleton(
+            event.id,
+            soleCurrentId !== null ? soleFrontierRank : -1,
+            event.operation,
+            event.timestamp,
+          );
+          if (result === "duplicate") {
+            assertMatchingDuplicate(graph.getEvent(event.id)!, event);
+            return { status: APPLY_REMOTE_EVENT_STATUS.Duplicate };
+          }
+          appended = result === "appended";
+        }
+        if (!appended) {
+          if (graph.hasEvent(event.id)) {
+            assertMatchingDuplicate(graph.getEvent(event.id)!, event);
+            return { status: APPLY_REMOTE_EVENT_STATUS.Duplicate };
+          }
+          graph.addEvent(event);
+        }
+        this.engineStatsOverride = null;
+        this.restoredSequenceRecords = null;
+        this.restoredDeleteTargets = null;
+        this.creditNewlyIntegrated(1);
+        if (validatedOperation !== null) {
+          this.applyPlainDocumentOperation(validatedOperation);
+        }
+        if (graph.getFrontierSize() === 1) {
+          const soleId = graph.getSoleFrontierId();
+          this.setSingletonCurrentVersion(soleId);
+          this.criticalCheckpoints.recordSingleton(
+            soleId,
+            this.documentBuffer,
+            graph.getEventCount(),
+          );
+        } else {
+          this.setCurrentVersion(graph.getFrontierView());
+        }
+        this.incrementalApplyCount++;
+        this.lastReplaySource = REPLAY_SOURCE.INCREMENTAL;
+        this.clearSupersededReplayCacheRefusal();
+        return {
+          status: APPLY_REMOTE_EVENT_STATUS.Integrated,
+          operation: toPositionOperation(validatedOperation),
+        };
+      }
+      if (graph.hasEvent(event.id)) {
+        const known = graph.getEvent(event.id)!;
+        assertMatchingDuplicate(known, event);
+        return { status: APPLY_REMOTE_EVENT_STATUS.Duplicate };
+      }
+      let hasMissingParent = false;
+      for (const parent of event.parentVersion) {
+        if (!graph.hasEvent(parent)) {
+          hasMissingParent = true;
+          break;
+        }
+      }
+      if (hasMissingParent) {
+        return this.applyRemoteEvents([cloneRemoteEvent(event)]).results[0]!;
+      }
+      const extendsCurrentVersion = this.equalsCurrentVersion(
+        event.parentVersion,
+      );
+      const snapshot = this.captureRemoteBatchSnapshot();
+      const transaction = graph.beginAppendTransaction();
+      try {
+        graph.addEvent(event);
+        const effect = this.advanceWithEvent(event, extendsCurrentVersion);
+        transaction.commit();
+        return {
+          status: APPLY_REMOTE_EVENT_STATUS.Integrated,
+          operation: effect.operation,
+        };
+      } catch (error) {
+        transaction.rollback();
+        this.restoreRemoteBatchSnapshot(snapshot, graph);
+        throw error;
+      }
+    }
+
+    const cloned = cloneRemoteEvent(event);
     const remoteEvents = this.ensureRemoteEvents();
-    const known =
-      graph.getEvent(cloned.id) ?? remoteEvents.getBufferedEvent(cloned.id);
+    const known = graph.hasEvent(cloned.id)
+      ? graph.getEvent(cloned.id)
+      : remoteEvents.getBufferedEvent(cloned.id);
     if (known !== undefined) {
       assertMatchingDuplicate(known, cloned);
       return { status: APPLY_REMOTE_EVENT_STATUS.Duplicate };
     }
-    if (
-      remoteEvents.pendingCount !== 0 ||
-      [...cloned.parentVersion].some((parent) => !graph.hasEvent(parent))
-    ) {
+    let hasMissingParent = remoteEvents.pendingCount !== 0;
+    if (!hasMissingParent) {
+      for (const parent of cloned.parentVersion) {
+        if (!graph.hasEvent(parent)) {
+          hasMissingParent = true;
+          break;
+        }
+      }
+    }
+    if (hasMissingParent) {
       return this.applyRemoteEvents([cloned]).results[0]!;
     }
 
-    const extendsCurrentVersion = versionsEqual(
+    const extendsCurrentVersion = this.equalsCurrentVersion(
       cloned.parentVersion,
-      this.currentVersion,
     );
     const snapshot = this.captureRemoteBatchSnapshot();
     const transaction = graph.beginAppendTransaction();
@@ -1462,7 +1711,7 @@ export class EgWalkerReplica {
     this.documentCache = null;
     this.replayCacheEvents += events.length;
     this.refreshReplayCacheMetrics();
-    this.currentVersion = graph.getFrontierView();
+    this.setCurrentVersionFromGraphFrontier(graph);
     this.restoredSequenceRecords = null;
     this.restoredDeleteTargets = null;
     this.incrementalApplyCount += events.length;
@@ -1495,11 +1744,14 @@ export class EgWalkerReplica {
     this.replayCacheBytes = 0;
 
     const operations: PositionOperation[] = [];
+    const candidates = prepared.candidates;
+    const candidateCount = candidates.length;
     const checkpointStart = Math.max(
       0,
-      prepared.candidates.length - MAX_RETAINED_CHECKPOINTS,
+      candidateCount - MAX_RETAINED_CHECKPOINTS,
     );
-    for (const [index, candidate] of prepared.candidates.entries()) {
+    for (let index = 0; index < candidateCount; index++) {
+      const candidate = candidates[index]!;
       const { event } = candidate;
       graph.addEvent(event);
       const operation = this.validateLocalOperation(event.operation);
@@ -1515,18 +1767,18 @@ export class EgWalkerReplica {
         operations.push(transformedOperation);
       }
       if (index >= checkpointStart) {
-        this.currentVersion = new Set([event.id]);
+        this.setSingletonCurrentVersion(event.id);
         this.maybeAdvanceCheckpoint();
       }
     }
-    this.creditNewlyIntegrated(prepared.candidates.length);
-    const last = prepared.candidates[prepared.candidates.length - 1];
+    this.creditNewlyIntegrated(candidateCount);
+    const last = candidates[candidateCount - 1];
     if (last !== undefined) {
-      this.currentVersion = new Set([last.event.id]);
+      this.setSingletonCurrentVersion(last.event.id);
     }
     this.restoredSequenceRecords = null;
     this.restoredDeleteTargets = null;
-    this.incrementalApplyCount += prepared.candidates.length;
+    this.incrementalApplyCount += candidateCount;
     this.lastReplaySource = REPLAY_SOURCE.INCREMENTAL;
     return operations;
   }
@@ -1637,7 +1889,7 @@ export class EgWalkerReplica {
       );
     }
 
-    this.currentVersion = new Set([batch.lastId]);
+    this.setSingletonCurrentVersion(batch.lastId);
     this.restoredSequenceRecords = null;
     this.restoredDeleteTargets = null;
     this.incrementalApplyCount += count;
@@ -2093,7 +2345,9 @@ export class EgWalkerReplica {
   private adoptValidationReplay(validator: EgWalkerReplica): void {
     this.documentBuffer = validator.documentBuffer;
     this.documentCache = validator.documentCache;
-    this.currentVersion = validator.currentVersion;
+    const validatedVersion = validator.currentVersion;
+    validator.ownedCurrentVersion = null;
+    this.setCurrentVersion(validatedVersion);
     this.engine = validator.engine;
     this.engineStatsOverride = validator.engineStatsOverride;
     this.retiredEngineStats = validator.retiredEngineStats;
@@ -2220,10 +2474,12 @@ export class EgWalkerReplica {
   }
 
   private captureRemoteBatchSnapshot(): RemoteBatchSnapshot {
+    const currentVersion = this.currentVersion;
+    this.ownedCurrentVersion = null;
     return {
       documentBuffer: this.documentBuffer,
       documentCache: this.documentCache,
-      currentVersion: this.currentVersion,
+      currentVersion,
       engineStats: this.engine?.getStats() ?? null,
       engineStatsOverride: this.engineStatsOverride,
       retiredEngineStats: this.retiredEngineStats,
@@ -2278,7 +2534,8 @@ export class EgWalkerReplica {
       snapshot.replicaPeakSequenceRecordCount;
     this.restoredSequenceRecords = snapshot.restoredSequenceRecords;
     this.restoredDeleteTargets = snapshot.restoredDeleteTargets;
-    this.currentVersion = new Set(snapshot.currentVersion);
+    const restoredVersion = new Set(snapshot.currentVersion);
+    this.setCurrentVersion(restoredVersion, restoredVersion);
     this.documentBuffer = snapshot.documentBuffer;
     this.documentCache = snapshot.documentCache;
     this.engineStatsOverride = snapshot.engineStatsOverride;
@@ -2352,8 +2609,79 @@ export class EgWalkerReplica {
     this.engine = restoredEngine;
   }
 
-  private shouldDeferLocalReplay(): boolean {
-    return this.deferLocalReplay && this.engine === null;
+  private get currentVersion(): Version {
+    if (this.currentVersionDirty) {
+      const soleId = this.soleCurrentVersionId!;
+      const owned = this.ownedCurrentVersion;
+      if (owned !== null) {
+        owned.clear();
+        owned.add(soleId);
+      } else {
+        const next = new Set<EventId>();
+        next.add(soleId);
+        this.currentVersionBacking = next;
+        this.ownedCurrentVersion = next;
+      }
+      this.currentVersionDirty = false;
+    }
+    return this.currentVersionBacking;
+  }
+
+  private setCurrentVersion(
+    version: Version,
+    ownedSet: Set<EventId> | null = null,
+  ): void {
+    this.currentVersionBacking = version;
+    this.ownedCurrentVersion = ownedSet;
+    this.currentVersionDirty = false;
+    if (ownedSet !== null && ownedSet.size === 1) {
+      for (const id of ownedSet) {
+        this.soleCurrentVersionId = id;
+      }
+    } else {
+      this.soleCurrentVersionId = null;
+    }
+  }
+
+  private setSingletonCurrentVersion(eventId: EventId): void {
+    this.soleCurrentVersionId = eventId;
+    this.currentVersionDirty = true;
+  }
+
+  private setCurrentVersionFromGraphFrontier(graph: EventGraph): void {
+    const frontierSize = graph.getFrontierSize();
+    if (frontierSize === 0) {
+      const owned = this.ownedCurrentVersion;
+      if (owned !== null) {
+        owned.clear();
+      } else {
+        const empty = new Set<EventId>();
+        this.currentVersionBacking = empty;
+        this.ownedCurrentVersion = empty;
+      }
+      this.soleCurrentVersionId = null;
+      this.currentVersionDirty = false;
+      return;
+    }
+    if (frontierSize === 1) {
+      this.setSingletonCurrentVersion(graph.getSoleFrontierId());
+      return;
+    }
+    this.currentVersionBacking = graph.getFrontierView();
+    this.ownedCurrentVersion = null;
+    this.soleCurrentVersionId = null;
+    this.currentVersionDirty = false;
+  }
+
+  private equalsCurrentVersion(version: ReadonlySet<EventId>): boolean {
+    const soleId = this.soleCurrentVersionId;
+    if (soleId !== null) {
+      return version.size === 1 && version.has(soleId);
+    }
+    if (this.currentVersionBacking.size === 0) {
+      return version.size === 0;
+    }
+    return versionsEqual(version, this.currentVersionBacking);
   }
 
   private applyPlainDocumentOperation(operation: ExternalOperation): void {
@@ -2572,7 +2900,8 @@ export class EgWalkerReplica {
 
     this.documentBuffer = PersistentUtf16Rope.from(this.initialText);
     this.documentCache = null;
-    this.currentVersion = new Set();
+    const emptyVersion = new Set<EventId>();
+    this.setCurrentVersion(emptyVersion, emptyVersion);
 
     const retainedCheckpointSectionStart = Math.max(
       0,
@@ -2686,7 +3015,7 @@ export class EgWalkerReplica {
             );
         this.documentBuffer = generated.textBuffer;
         this.documentCache = null;
-        this.currentVersion = endVersion;
+        this.setCurrentVersion(endVersion);
         aggregateStats = mergeEngineStats(aggregateStats, generated.stats);
         maxLinearBridgeEvents = selectPackedLinearBridgeEventLimit(
           generated.stats,
@@ -2730,7 +3059,7 @@ export class EgWalkerReplica {
     if (replayedEventCount !== plan.eventCount) {
       throw new Error("Packed replay plan did not apply every graph event");
     }
-    this.currentVersion = graph.getFrontierView();
+    this.setCurrentVersionFromGraphFrontier(graph);
     this.engine = retainedEngine;
     this.engineStatsOverride =
       aggregateStats === null
@@ -2797,7 +3126,8 @@ export class EgWalkerReplica {
 
     this.documentBuffer = PersistentUtf16Rope.from(this.initialText);
     this.documentCache = null;
-    this.currentVersion = new Set();
+    const emptyVersion = new Set<EventId>();
+    this.setCurrentVersion(emptyVersion, emptyVersion);
 
     const packed = graph.getPackedLinearReplayView();
     if (packed === null) {
@@ -2870,7 +3200,7 @@ export class EgWalkerReplica {
     if (replayedEventCount !== eventCount) {
       throw new Error("Event graph changed during linear replay");
     }
-    this.currentVersion = graph.getFrontierView();
+    this.setCurrentVersionFromGraphFrontier(graph);
     this.engine = null;
     this.engineStatsOverride = null;
     this.engineRecoveryAnchor = null;
@@ -2966,7 +3296,7 @@ export class EgWalkerReplica {
     }
 
     if (end > start) {
-      this.currentVersion = new Set([plan.eventIdAt(end - 1)]);
+      this.setSingletonCurrentVersion(plan.eventIdAt(end - 1));
     }
   }
 
@@ -3034,7 +3364,7 @@ export class EgWalkerReplica {
     this.documentBuffer = replay.editor.finish();
     this.documentCache = null;
     if (end > start) {
-      this.currentVersion = new Set([plan.eventIdAt(end - 1)]);
+      this.setSingletonCurrentVersion(plan.eventIdAt(end - 1));
     }
   }
 
@@ -3252,7 +3582,7 @@ export class EgWalkerReplica {
       if (operation !== null) {
         this.applyPlainDocumentOperation(operation);
       }
-      this.currentVersion = graph.getFrontierView();
+      this.setCurrentVersionFromGraphFrontier(graph);
       this.incrementalApplyCount++;
       this.lastReplaySource = REPLAY_SOURCE.INCREMENTAL;
       this.clearSupersededReplayCacheRefusal();
@@ -3270,7 +3600,7 @@ export class EgWalkerReplica {
       const applied = this.engine.applyEvent(event, graph);
       this.documentBuffer = applied.textBuffer;
       this.documentCache = null;
-      this.currentVersion = graph.getFrontierView();
+      this.setCurrentVersionFromGraphFrontier(graph);
       this.incrementalApplyCount++;
       this.lastReplaySource = REPLAY_SOURCE.INCREMENTAL;
       this.replayCacheEvents++;
@@ -3640,7 +3970,7 @@ export class EgWalkerReplica {
     );
     this.documentBuffer = replay.textBuffer;
     this.documentCache = null;
-    this.currentVersion = frontier;
+    this.setCurrentVersion(frontier);
     this.restoredSequenceRecords = null;
     this.restoredDeleteTargets = null;
     const graphEventCount = graph.getEventCount();

@@ -37,6 +37,7 @@ type CRDTItemIndexFields =
   | "segmented"
   | "external"
   | "sequenceLeaf"
+  | "sequenceLeafOffset"
   | "runNode";
 
 /**
@@ -52,6 +53,7 @@ export const crdtItem = (
   segmented: fields.segmented,
   external: fields.external,
   sequenceLeaf: null,
+  sequenceLeafOffset: -1,
   runNode: null,
 });
 

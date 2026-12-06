@@ -1,5 +1,5 @@
 import type { ExternalOperation } from "../../types";
-import type { IndexedSequence } from "../indexed-sequence";
+import type { IndexedSequence, PrepareLanding } from "../indexed-sequence";
 import { DeleteTargetIndex } from "./delete-target-index";
 import {
   PLACEHOLDER_AGENT,
@@ -13,6 +13,14 @@ import { coalesceDeleteRuns } from "./text-utils";
 
 const NO_TRANSFORMED_OPERATIONS: ReadonlyArray<ExternalOperation> =
   Object.freeze([]);
+
+const deletePrepareLanding: PrepareLanding<AugmentedCRDTItem> = {
+  position: 0,
+  offsetInRecord: 0,
+  item: undefined,
+  leaf: null,
+  leafOffset: 0,
+};
 
 export interface DeleteHandlerDeps {
   readonly sequence: IndexedSequence<AugmentedCRDTItem>;
@@ -82,11 +90,9 @@ export const applyDelete = (
 
   try {
     while (remaining > 0) {
-      const landing = sequence.prepareIndexToPositionAndOffset(
-        operationIndex,
-        false,
-      );
-      const candidate = sequence.at(landing.position);
+      sequence.findPrepareLanding(operationIndex, false, deletePrepareLanding);
+      const landing = deletePrepareLanding;
+      const candidate = landing.item;
       if (!candidate) {
         // The ranked B-tree just told us the prepare-weight prefix sum lands
         // on `landing.position`, so a missing record there means the tree's

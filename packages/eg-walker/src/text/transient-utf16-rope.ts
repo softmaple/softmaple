@@ -53,6 +53,11 @@ export class TransientUtf16RopeEditor {
   private finished: PersistentUtf16Rope | null = null;
   private dirty = false;
   private priorityState = 0x9e3779b9;
+  private splitLeft: PieceNode | null = null;
+  private splitRight: PieceNode | null = null;
+  private pendingIndex = -1;
+  private pendingText = "";
+  private pendingHasSurrogates = false;
 
   constructor(private readonly base: PersistentUtf16Rope) {
     this.root =
@@ -70,27 +75,41 @@ export class TransientUtf16RopeEditor {
   }
 
   get length(): number {
-    return this.finished?.length ?? nodeLength(this.root);
+    return this.finished !== null
+      ? this.finished.length
+      : nodeLength(this.root) + this.pendingText.length;
   }
 
   get hasSurrogateCodeUnits(): boolean {
+    if (this.finished !== null) {
+      return this.finished.hasSurrogateCodeUnits;
+    }
     return (
-      this.finished?.hasSurrogateCodeUnits ??
-      this.root?.hasSurrogateCodeUnits ??
-      false
+      (this.root?.hasSurrogateCodeUnits ?? false) || this.pendingHasSurrogates
     );
   }
 
   codeUnitAt(index: number): number | undefined {
-    if (!Number.isSafeInteger(index) || index < 0 || index >= this.length) {
+    const totalLength = this.length;
+    if (!isNonNegativeSafeInteger(index) || index >= totalLength) {
       return undefined;
     }
     if (this.finished !== null) {
       return this.finished.codeUnitAt(index);
     }
 
-    let node = this.root;
     let offset = index;
+    const pendingIndex = this.pendingIndex;
+    if (pendingIndex !== -1 && offset >= pendingIndex) {
+      const local = offset - pendingIndex;
+      const pendingLength = this.pendingText.length;
+      if (local < pendingLength) {
+        return this.pendingText.charCodeAt(local);
+      }
+      offset -= pendingLength;
+    }
+
+    let node = this.root;
     while (node !== null) {
       const leftLength = nodeLength(node.left);
       if (offset < leftLength) {
@@ -117,15 +136,22 @@ export class TransientUtf16RopeEditor {
       return;
     }
 
-    const [left, right] = this.split(this.root, index);
-    const inserted = this.createNode({
-      kind: "text",
-      text,
-      start: 0,
-      end: text.length,
-      hasSurrogateCodeUnits: containsUtf16SurrogateCodeUnit(text),
-    });
-    this.root = mergeNodes(mergeNodes(left, inserted), right);
+    const pendingIndex = this.pendingIndex;
+    if (
+      pendingIndex !== -1 &&
+      index === pendingIndex + this.pendingText.length
+    ) {
+      this.pendingText += text;
+      if (!this.pendingHasSurrogates && containsUtf16SurrogateCodeUnit(text)) {
+        this.pendingHasSurrogates = true;
+      }
+      return;
+    }
+
+    this.flushPendingInsert();
+    this.pendingIndex = index;
+    this.pendingText = text;
+    this.pendingHasSurrogates = containsUtf16SurrogateCodeUnit(text);
     this.dirty = true;
   }
 
@@ -136,8 +162,40 @@ export class TransientUtf16RopeEditor {
       return;
     }
 
-    const [left, suffix] = this.split(this.root, index);
-    const [, right] = this.split(suffix, length);
+    const pendingIndex = this.pendingIndex;
+    if (
+      pendingIndex !== -1 &&
+      index >= pendingIndex &&
+      index + length <= pendingIndex + this.pendingText.length
+    ) {
+      const localStart = index - pendingIndex;
+      const localEnd = localStart + length;
+      if (localEnd === this.pendingText.length) {
+        this.pendingText = this.pendingText.slice(0, localStart);
+      } else {
+        this.pendingText =
+          this.pendingText.slice(0, localStart) +
+          this.pendingText.slice(localEnd);
+      }
+      if (this.pendingText.length === 0) {
+        this.pendingIndex = -1;
+        this.pendingHasSurrogates = false;
+      } else if (this.pendingHasSurrogates) {
+        this.pendingHasSurrogates = containsUtf16SurrogateCodeUnit(
+          this.pendingText,
+        );
+      }
+      return;
+    }
+
+    this.flushPendingInsert();
+    this.splitIntoScratch(this.root, index);
+    const left = this.splitLeft;
+    const suffix = this.splitRight;
+    this.splitIntoScratch(suffix, length);
+    const right = this.splitRight;
+    this.splitLeft = null;
+    this.splitRight = null;
     this.root = mergeNodes(left, right);
     this.dirty = true;
   }
@@ -153,6 +211,7 @@ export class TransientUtf16RopeEditor {
       return this.finished;
     }
 
+    this.flushPendingInsert();
     this.finished = PersistentUtf16Rope.assemble((assembler) => {
       this.appendPieces(assembler);
     });
@@ -164,6 +223,32 @@ export class TransientUtf16RopeEditor {
     if (this.finished !== null) {
       throw new Error("Cannot edit a finished transient UTF-16 rope");
     }
+  }
+
+  private flushPendingInsert(): void {
+    const index = this.pendingIndex;
+    if (index === -1) {
+      return;
+    }
+    const text = this.pendingText;
+    const hasSurrogateCodeUnits = this.pendingHasSurrogates;
+    this.pendingIndex = -1;
+    this.pendingText = "";
+    this.pendingHasSurrogates = false;
+
+    this.splitIntoScratch(this.root, index);
+    const left = this.splitLeft;
+    const right = this.splitRight;
+    this.splitLeft = null;
+    this.splitRight = null;
+    const inserted = this.createNode({
+      kind: "text",
+      text,
+      start: 0,
+      end: text.length,
+      hasSurrogateCodeUnits,
+    });
+    this.root = mergeNodes(mergeNodes(left, inserted), right);
   }
 
   private nextPriority(): number {
@@ -179,38 +264,38 @@ export class TransientUtf16RopeEditor {
     return new PieceNode(piece, this.nextPriority());
   }
 
-  private split(
-    root: PieceNode | null,
-    index: number,
-  ): readonly [PieceNode | null, PieceNode | null] {
+  private splitIntoScratch(root: PieceNode | null, index: number): void {
     if (root === null) {
-      return [null, null];
+      this.splitLeft = null;
+      this.splitRight = null;
+      return;
     }
 
     const leftLength = nodeLength(root.left);
     const ownLength = pieceLength(root.piece);
     if (index < leftLength) {
-      const [left, right] = this.split(root.left, index);
-      root.left = right;
-      return [left, updateNode(root)];
+      this.splitIntoScratch(root.left, index);
+      root.left = this.splitRight;
+      this.splitRight = updateNode(root);
+      return;
     }
     if (index > leftLength + ownLength) {
-      const [left, right] = this.split(
-        root.right,
-        index - leftLength - ownLength,
-      );
-      root.right = left;
-      return [updateNode(root), right];
+      this.splitIntoScratch(root.right, index - leftLength - ownLength);
+      root.right = this.splitLeft;
+      this.splitLeft = updateNode(root);
+      return;
     }
     if (index === leftLength) {
-      const left = root.left;
+      this.splitLeft = root.left;
       root.left = null;
-      return [left, updateNode(root)];
+      this.splitRight = updateNode(root);
+      return;
     }
     if (index === leftLength + ownLength) {
-      const right = root.right;
+      this.splitRight = root.right;
       root.right = null;
-      return [updateNode(root), right];
+      this.splitLeft = updateNode(root);
+      return;
     }
 
     const localIndex = index - leftLength;
@@ -221,7 +306,8 @@ export class TransientUtf16RopeEditor {
     const rightPiece = this.createNode(
       slicePiece(originalPiece, localIndex, ownLength),
     );
-    return [updateNode(root), mergeNodes(rightPiece, originalRight)];
+    this.splitLeft = updateNode(root);
+    this.splitRight = mergeNodes(rightPiece, originalRight);
   }
 
   private appendPieces(assembler: Utf16RopeAssembler): void {
@@ -265,15 +351,20 @@ export class TransientUtf16RopeEditor {
 
 const pieceLength = (piece: Piece): number => piece.end - piece.start;
 
-const nodeLength = (node: PieceNode | null): number => node?.totalLength ?? 0;
+const nodeLength = (node: PieceNode | null): number =>
+  node === null ? 0 : node.totalLength;
 
 const updateNode = (node: PieceNode): PieceNode => {
+  const left = node.left;
+  const right = node.right;
   node.totalLength =
-    nodeLength(node.left) + pieceLength(node.piece) + nodeLength(node.right);
+    (left === null ? 0 : left.totalLength) +
+    (node.piece.end - node.piece.start) +
+    (right === null ? 0 : right.totalLength);
   node.hasSurrogateCodeUnits =
-    (node.left?.hasSurrogateCodeUnits ?? false) ||
+    (left !== null && left.hasSurrogateCodeUnits) ||
     node.piece.hasSurrogateCodeUnits ||
-    (node.right?.hasSurrogateCodeUnits ?? false);
+    (right !== null && right.hasSurrogateCodeUnits);
   return node;
 };
 
@@ -295,11 +386,24 @@ const mergeNodes = (
   return updateNode(right);
 };
 
-const slicePiece = (piece: Piece, start: number, end: number): Piece => ({
-  ...piece,
-  start: piece.start + start,
-  end: piece.start + end,
-});
+const slicePiece = (piece: Piece, start: number, end: number): Piece => {
+  if (piece.kind === "rope") {
+    return {
+      kind: "rope",
+      rope: piece.rope,
+      start: piece.start + start,
+      end: piece.start + end,
+      hasSurrogateCodeUnits: piece.hasSurrogateCodeUnits,
+    };
+  }
+  return {
+    kind: "text",
+    text: piece.text,
+    start: piece.start + start,
+    end: piece.start + end,
+    hasSurrogateCodeUnits: piece.hasSurrogateCodeUnits,
+  };
+};
 
 const combineAdjacentPieces = (left: Piece, right: Piece): Piece | null => {
   if (
@@ -308,7 +412,14 @@ const combineAdjacentPieces = (left: Piece, right: Piece): Piece | null => {
     left.rope === right.rope &&
     left.end === right.start
   ) {
-    return { ...left, end: right.end };
+    return {
+      kind: "rope",
+      rope: left.rope,
+      start: left.start,
+      end: right.end,
+      hasSurrogateCodeUnits:
+        left.hasSurrogateCodeUnits || right.hasSurrogateCodeUnits,
+    };
   }
   if (
     left.kind === "text" &&
@@ -316,7 +427,14 @@ const combineAdjacentPieces = (left: Piece, right: Piece): Piece | null => {
     left.text === right.text &&
     left.end === right.start
   ) {
-    return { ...left, end: right.end };
+    return {
+      kind: "text",
+      text: left.text,
+      start: left.start,
+      end: right.end,
+      hasSurrogateCodeUnits:
+        left.hasSurrogateCodeUnits || right.hasSurrogateCodeUnits,
+    };
   }
   return null;
 };
@@ -329,7 +447,11 @@ const appendCompactedPiece = (
   boundariesByRope: Map<PersistentUtf16Rope, ReadonlyArray<number>>,
 ): void => {
   if (piece.kind === "text") {
-    assembler.appendText(piece.text.slice(piece.start, piece.end));
+    assembler.appendText(
+      piece.start === 0 && piece.end === piece.text.length
+        ? piece.text
+        : piece.text.slice(piece.start, piece.end),
+    );
     return;
   }
   if (pieceLength(piece) < UTF16_ROPE_MIN_LEAF) {
@@ -379,7 +501,7 @@ const lowerBound = (values: ReadonlyArray<number>, target: number): number => {
   let low = 0;
   let high = values.length;
   while (low < high) {
-    const middle = Math.floor((low + high) / 2);
+    const middle = (low + high) >>> 1;
     if (values[middle]! < target) {
       low = middle + 1;
     } else {
@@ -393,7 +515,7 @@ const upperBound = (values: ReadonlyArray<number>, target: number): number => {
   let low = 0;
   let high = values.length;
   while (low < high) {
-    const middle = Math.floor((low + high) / 2);
+    const middle = (low + high) >>> 1;
     if (values[middle]! <= target) {
       low = middle + 1;
     } else {
@@ -403,13 +525,17 @@ const upperBound = (values: ReadonlyArray<number>, target: number): number => {
   return low;
 };
 
+const isNonNegativeSafeInteger = (value: number): boolean =>
+  ((value | 0) === value && value >= 0) ||
+  (Number.isSafeInteger(value) && value >= 0);
+
 const assertIndex = (
   index: number,
   length: number,
   allowEnd: boolean,
 ): void => {
   const max = allowEnd ? length : length - 1;
-  if (!Number.isSafeInteger(index) || index < 0 || index > max) {
+  if (!isNonNegativeSafeInteger(index) || index > max) {
     throw new Error(
       `Invalid transient rope index ${index} for length ${length}`,
     );
@@ -418,10 +544,8 @@ const assertIndex = (
 
 const assertRange = (index: number, length: number, total: number): void => {
   if (
-    !Number.isSafeInteger(index) ||
-    !Number.isSafeInteger(length) ||
-    index < 0 ||
-    length < 0 ||
+    !isNonNegativeSafeInteger(index) ||
+    !isNonNegativeSafeInteger(length) ||
     index + length > total
   ) {
     throw new Error(

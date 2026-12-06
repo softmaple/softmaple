@@ -158,6 +158,7 @@ export class ItemIdCodec {
         segmented: undefined,
         external: identity.external,
         sequenceLeaf: null,
+        sequenceLeafOffset: -1,
         runNode: null,
       };
     });

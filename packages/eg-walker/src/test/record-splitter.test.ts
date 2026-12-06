@@ -246,6 +246,7 @@ const ITEM_FIELDS = [
   "segmented",
   "external",
   "sequenceLeaf",
+  "sequenceLeafOffset",
   "runNode",
 ];
 

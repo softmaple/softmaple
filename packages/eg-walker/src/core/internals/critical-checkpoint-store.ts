@@ -67,8 +67,59 @@ export interface CriticalCheckpointStoreSnapshot {
   readonly misses: number;
 }
 
+class SingletonCriticalCheckpoint {
+  private cachedVersion: Version | null;
+
+  constructor(
+    readonly soleEventId: EventId,
+    readonly textBuffer: PersistentUtf16Rope,
+    readonly eventCount: number,
+    readonly validatedEventCount: number,
+    readonly invalid: boolean,
+    readonly requiresFullValidation: boolean,
+    cachedVersion: Version | null,
+  ) {
+    this.cachedVersion = cachedVersion;
+  }
+
+  get version(): Version {
+    if (this.cachedVersion === null) {
+      const set = new Set<EventId>();
+      set.add(this.soleEventId);
+      this.cachedVersion = set;
+    }
+    return this.cachedVersion;
+  }
+
+  get criticalityValidation(): NonNullable<
+    CriticalCheckpoint["criticalityValidation"]
+  > {
+    return {
+      validatedEventCount: this.validatedEventCount,
+      invalid: this.invalid,
+      requiresFullValidation: this.requiresFullValidation,
+    };
+  }
+
+  withValidation(
+    validation: NonNullable<CriticalCheckpoint["criticalityValidation"]>,
+  ): SingletonCriticalCheckpoint {
+    return new SingletonCriticalCheckpoint(
+      this.soleEventId,
+      this.textBuffer,
+      this.eventCount,
+      validation.validatedEventCount,
+      validation.invalid,
+      validation.requiresFullValidation,
+      this.cachedVersion,
+    );
+  }
+}
+
 export class CriticalCheckpointStore {
-  private checkpoints: ReadonlyArray<CriticalCheckpoint> = [];
+  private checkpoints: CriticalCheckpoint[] = [];
+  private readonly eventCounts = new Float64Array(MAX_RETAINED_CHECKPOINTS);
+  private shared = false;
   private hitCount = 0;
   private missCount = 0;
 
@@ -107,6 +158,7 @@ export class CriticalCheckpointStore {
   }
 
   snapshotForTransaction(): CriticalCheckpointStoreSnapshot {
+    this.shared = true;
     return {
       checkpoints: this.checkpoints,
       hits: this.hitCount,
@@ -115,14 +167,19 @@ export class CriticalCheckpointStore {
   }
 
   restoreTransaction(snapshot: CriticalCheckpointStoreSnapshot): void {
-    this.checkpoints = snapshot.checkpoints;
+    this.checkpoints = snapshot.checkpoints as CriticalCheckpoint[];
+    this.shared = true;
+    this.syncEventCounts();
     this.hitCount = snapshot.hits;
     this.missCount = snapshot.misses;
   }
 
   toSnapshot(): ReadonlyArray<CriticalCheckpointSnapshot> {
     return this.checkpoints.map((checkpoint) => ({
-      version: Array.from(checkpoint.version),
+      version:
+        checkpoint instanceof SingletonCriticalCheckpoint
+          ? [checkpoint.soleEventId]
+          : Array.from(checkpoint.version),
       text: checkpoint.textBuffer.toString(),
       eventCount: checkpoint.eventCount,
     }));
@@ -144,6 +201,8 @@ export class CriticalCheckpointStore {
           },
         };
       });
+    this.shared = false;
+    this.syncEventCounts();
     this.hitCount = 0;
     this.missCount = 0;
   }
@@ -161,7 +220,48 @@ export class CriticalCheckpointStore {
     // that frontier. The singleton frontier is therefore critical by
     // definition, so avoid the analyzer's full ancestor expansion on the
     // sequential hot path.
-    this.record(graph.getFrontierView(), document, graph.getEventCount());
+    this.recordSingleton(
+      graph.getSoleFrontierId(),
+      typeof document === "string"
+        ? PersistentUtf16Rope.from(document)
+        : document,
+      graph.getEventCount(),
+    );
+  }
+
+  /**
+   * Fast path for recording a singleton critical frontier without materializing
+   * a `Set` until a caller reads `.version`.
+   */
+  recordSingleton(
+    eventId: EventId,
+    document: PersistentUtf16Rope,
+    eventCount: number,
+  ): void {
+    const checkpoints = this.checkpoints;
+    const len = checkpoints.length;
+    if (len > 0) {
+      const last = checkpoints[len - 1]!;
+      if (
+        last.eventCount === eventCount &&
+        (last instanceof SingletonCriticalCheckpoint
+          ? last.soleEventId === eventId
+          : last.version.size === 1 && last.version.has(eventId))
+      ) {
+        return;
+      }
+    }
+    this.append(
+      new SingletonCriticalCheckpoint(
+        eventId,
+        document,
+        eventCount,
+        eventCount,
+        false,
+        false,
+        null,
+      ),
+    );
   }
 
   /**
@@ -264,6 +364,8 @@ export class CriticalCheckpointStore {
           ];
     this.checkpoints =
       next.length <= MAX_RETAINED_CHECKPOINTS ? next : thinCheckpoints(next);
+    this.shared = false;
+    this.syncEventCounts();
   }
 
   pickFor(graph: EventGraph): CriticalCheckpoint | null {
@@ -271,15 +373,33 @@ export class CriticalCheckpointStore {
     for (let i = this.checkpoints.length - 1; i >= 0 && picked === null; i--) {
       const candidate = this.checkpoints[i];
       if (candidate && this.isStillCritical(graph, candidate)) {
-        picked = candidate;
+        picked = this.checkpoints[i] ?? candidate;
       }
     }
     // A cut that stopped being critical never becomes critical again, so a
     // checkpoint that failed the check would only take a slot of the ladder
     // from a usable one.
-    this.checkpoints = this.checkpoints.filter(
-      (checkpoint) => checkpoint.criticalityValidation?.invalid !== true,
-    );
+    let hasInvalid = false;
+    for (let i = 0; i < this.checkpoints.length; i++) {
+      const entry = this.checkpoints[i]!;
+      const invalid =
+        entry instanceof SingletonCriticalCheckpoint
+          ? entry.invalid
+          : entry.criticalityValidation?.invalid === true;
+      if (invalid) {
+        hasInvalid = true;
+        break;
+      }
+    }
+    if (hasInvalid) {
+      this.checkpoints = this.checkpoints.filter((checkpoint) =>
+        checkpoint instanceof SingletonCriticalCheckpoint
+          ? !checkpoint.invalid
+          : checkpoint.criticalityValidation?.invalid !== true,
+      );
+      this.shared = false;
+      this.syncEventCounts();
+    }
     if (picked === null) {
       this.missCount++;
     } else {
@@ -292,29 +412,42 @@ export class CriticalCheckpointStore {
     graph: EventGraph,
     candidate: CriticalCheckpoint,
   ): boolean {
-    const validation = candidate.criticalityValidation ?? {
-      validatedEventCount: candidate.eventCount,
-      invalid: false,
-      requiresFullValidation: false,
-    };
-    if (validation.invalid) {
+    let validatedEventCount: number;
+    let invalid: boolean;
+    let requiresFullValidation: boolean;
+    if (candidate instanceof SingletonCriticalCheckpoint) {
+      validatedEventCount = candidate.validatedEventCount;
+      invalid = candidate.invalid;
+      requiresFullValidation = candidate.requiresFullValidation;
+    } else {
+      const validation = candidate.criticalityValidation;
+      validatedEventCount =
+        validation?.validatedEventCount ?? candidate.eventCount;
+      invalid = validation?.invalid ?? false;
+      requiresFullValidation = validation?.requiresFullValidation ?? false;
+    }
+    if (invalid) {
       return false;
     }
 
     const eventCount = graph.getEventCount();
-    const untrusted = validation.requiresFullValidation;
+    const untrusted = requiresFullValidation;
     if (
       untrusted &&
       graph.expandVersion(candidate.version).size !== candidate.eventCount
     ) {
-      this.updateValidation(candidate, { ...validation, invalid: true });
+      this.updateValidation(candidate, {
+        validatedEventCount,
+        invalid: true,
+        requiresFullValidation,
+      });
       return false;
     }
     if (
       !graph.isInsertionSuffixDominatedBy(
         candidate.version,
         candidate.eventCount,
-        validation.validatedEventCount,
+        validatedEventCount,
       )
     ) {
       // Native input can contain a valid but redundant (non-frontier)
@@ -323,12 +456,17 @@ export class CriticalCheckpointStore {
       // path.
       if (untrusted && this.analyzer.isCritical(graph, candidate.version)) {
         this.updateValidation(candidate, {
-          ...validation,
           validatedEventCount: eventCount,
+          invalid: false,
+          requiresFullValidation,
         });
         return true;
       }
-      this.updateValidation(candidate, { ...validation, invalid: true });
+      this.updateValidation(candidate, {
+        validatedEventCount,
+        invalid: true,
+        requiresFullValidation,
+      });
       return false;
     }
     this.updateValidation(candidate, {
@@ -344,17 +482,72 @@ export class CriticalCheckpointStore {
     checkpoint: CriticalCheckpoint,
     validation: NonNullable<CriticalCheckpoint["criticalityValidation"]>,
   ): CriticalCheckpoint {
-    const updated = { ...checkpoint, criticalityValidation: validation };
-    this.checkpoints = this.checkpoints.map((entry) =>
-      entry === checkpoint ? updated : entry,
-    );
+    const updated: CriticalCheckpoint =
+      checkpoint instanceof SingletonCriticalCheckpoint
+        ? checkpoint.withValidation(validation)
+        : { ...checkpoint, criticalityValidation: validation };
+    this.ensureWritable();
+    const idx = this.checkpoints.indexOf(checkpoint);
+    if (idx !== -1) {
+      this.checkpoints[idx] = updated;
+    }
     return updated;
   }
 
+  private ensureWritable(): void {
+    if (this.shared) {
+      this.checkpoints = this.checkpoints.slice();
+      this.shared = false;
+    }
+  }
+
+  private syncEventCounts(): void {
+    const checkpoints = this.checkpoints;
+    const counts = this.eventCounts;
+    const len = checkpoints.length;
+    for (let i = 0; i < len; i++) {
+      counts[i] = checkpoints[i]!.eventCount;
+    }
+  }
+
   private append(checkpoint: CriticalCheckpoint): void {
-    const next = [...this.checkpoints, checkpoint];
-    this.checkpoints =
-      next.length <= MAX_RETAINED_CHECKPOINTS ? next : thinCheckpoints(next);
+    this.ensureWritable();
+    const checkpoints = this.checkpoints;
+    const counts = this.eventCounts;
+    const len = checkpoints.length;
+    const head = checkpoint.eventCount;
+    if (len < MAX_RETAINED_CHECKPOINTS) {
+      checkpoints.push(checkpoint);
+      counts[len] = head;
+      return;
+    }
+    // Thin in place with the same victim selection as `thinCheckpoints`,
+    // reading packed event counts and cross-multiplying positive depths to
+    // avoid polymorphic property loads and floating-point divisions.
+    let victim = 1;
+    let bestGap = counts[2]! - counts[0]!;
+    let bestDepth = head - counts[1]! + 1;
+    const lastInterior = len - 1;
+    for (let index = 2; index < lastInterior; index++) {
+      const gap = counts[index + 1]! - counts[index - 1]!;
+      const depth = head - counts[index]! + 1;
+      if (gap * bestDepth < bestGap * depth) {
+        bestGap = gap;
+        bestDepth = depth;
+        victim = index;
+      }
+    }
+    const tailGap = head - counts[lastInterior - 1]!;
+    const tailDepth = head - counts[lastInterior]! + 1;
+    if (tailGap * bestDepth < bestGap * tailDepth) {
+      victim = lastInterior;
+    }
+    for (let index = victim; index < lastInterior; index++) {
+      checkpoints[index] = checkpoints[index + 1]!;
+      counts[index] = counts[index + 1]!;
+    }
+    checkpoints[lastInterior] = checkpoint;
+    counts[lastInterior] = head;
   }
 }
 
@@ -375,7 +568,7 @@ export class CriticalCheckpointStore {
  */
 const thinCheckpoints = (
   checkpoints: ReadonlyArray<CriticalCheckpoint>,
-): ReadonlyArray<CriticalCheckpoint> => {
+): CriticalCheckpoint[] => {
   const last = checkpoints[checkpoints.length - 1];
   if (checkpoints.length < 3 || last === undefined) {
     return checkpoints.slice(checkpoints.length - MAX_RETAINED_CHECKPOINTS);

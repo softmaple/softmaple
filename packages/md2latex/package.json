@@ -9,7 +9,9 @@
       "import": "./dist/md2latex.js"
     }
   },
-  "files": ["dist"],
+  "files": [
+    "dist"
+  ],
   "scripts": {
     "build": "tsup src/md2latex.ts --format esm --dts --clean",
     "typecheck": "tsc --noEmit",
@@ -32,7 +34,7 @@
   "devDependencies": {
     "@softmaple/eslint-config": "workspace:*",
     "@softmaple/typescript-config": "workspace:*",
-    "@vitest/coverage-v8": "^4.1.10",
+    "@vitest/coverage-v8": "^4.1.12",
     "tsup": "8.5.1",
     "typescript": "^5.9.3",
     "vitest": "^4.1.10"

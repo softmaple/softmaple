@@ -1,125 +1,188 @@
 {
-  "version": 1,
   "skills": {
     "agents-sdk": {
-      "source": "cloudflare/skills",
-      "sourceType": "github",
+      "computedHash": "8d6021e4132396d6d1aecf3cf18677219eb070a01f35f0aca15e309fe91edb1a",
       "skillPath": "skills/agents-sdk/SKILL.md",
-      "computedHash": "a9f1d15143627d772d318e8675f8a26999d372592d21a2134d25c2ed15ebc8e5"
+      "source": "cloudflare/skills",
+      "sourceType": "github"
     },
     "cloudflare": {
-      "source": "cloudflare/skills",
-      "sourceType": "github",
+      "computedHash": "8175f7650ff8720084f8ec27f25eccdfe3f4f4b3bf1a270bc96722158380c029",
       "skillPath": "skills/cloudflare/SKILL.md",
-      "computedHash": "c9b25ff6c3be26e74162e7df183990f8ee76ad6d1ee37d9ca50b4dd23cb06ad1"
+      "source": "cloudflare/skills",
+      "sourceType": "github"
     },
     "cloudflare-email-service": {
-      "source": "cloudflare/skills",
-      "sourceType": "github",
+      "computedHash": "97025c6184461a68f2d922aea31ddfe30b1e1d1dac0fabb98debac952032ffba",
       "skillPath": "skills/cloudflare-email-service/SKILL.md",
-      "computedHash": "d2905141e0883fd3dfd4318e582de04f5a49d6e1b8971b2c7dcf708baf79cb0e"
+      "source": "cloudflare/skills",
+      "sourceType": "github"
     },
     "cloudflare-one": {
-      "source": "cloudflare/skills",
-      "sourceType": "github",
+      "computedHash": "99bba09975c7f2c6971e500ef95bd3de7907831d39b130be047ea50205d022a8",
       "skillPath": "skills/cloudflare-one/SKILL.md",
-      "computedHash": "b59b87e0f533dce3bf32d7e46f6f14f1d01bab5158b59679c8f4644522df3447"
+      "source": "cloudflare/skills",
+      "sourceType": "github"
     },
     "cloudflare-one-migrations": {
-      "source": "cloudflare/skills",
-      "sourceType": "github",
+      "computedHash": "ee17486c9c90527324400a7434097b2741abe48b68b27226d550347a9a5cd9bf",
       "skillPath": "skills/cloudflare-one-migrations/SKILL.md",
-      "computedHash": "24b397f739cc639f8bff90255a8c237c14ab84753a04ccc934e9a7030dce9549"
+      "source": "cloudflare/skills",
+      "sourceType": "github"
+    },
+    "component-docs": {
+      "commit": "2c124c53511fe9db437557833f72a1984aa66226",
+      "computedHash": "9023298e1534c5dfc4d807c87374645dc9da4975424ef2caac55222407cd1797",
+      "installMode": "copy",
+      "ref": "v11.0.2",
+      "skillPath": "skills/component-docs/SKILL.md",
+      "source": "storybookjs/skills",
+      "sourceType": "github"
     },
     "durable-objects": {
-      "source": "cloudflare/skills",
-      "sourceType": "github",
+      "computedHash": "446310ffe91f7c8cd19f63f3605ce1c0ba03f206867b9a2be411f07c737e0b93",
       "skillPath": "skills/durable-objects/SKILL.md",
-      "computedHash": "39266b1d6b680c584cc7f75459a2b7eb428a06f6b5f4e95d45a8aa7454fbf53e"
+      "source": "cloudflare/skills",
+      "sourceType": "github"
     },
     "find-skills": {
-      "source": "vercel-labs/skills",
-      "sourceType": "github",
+      "computedHash": "",
       "skillPath": "skills/find-skills/SKILL.md",
-      "computedHash": "b146008599c31057cef1c145774cea5d5afb30e8f43fa802e47a4b461419aaaf"
+      "source": "vercel-labs/skills",
+      "sourceType": "github"
     },
     "frontend-design": {
-      "source": "anthropics/skills",
-      "sourceType": "github",
+      "computedHash": "83485963700bcf11d5bf78118facb301676b69d918fee2e45a95e7f1a2840f6c",
       "skillPath": "skills/frontend-design/SKILL.md",
-      "computedHash": "89496d5dd00f4810205f351759594fc2742bf8eea85a2f2b2d1de59f4bd91576"
+      "source": "anthropics/skills",
+      "sourceType": "github"
     },
     "javascript-testing-expert": {
-      "source": "dubzzz/fast-check",
-      "sourceType": "github",
+      "computedHash": "daf89828d78373619152f40511250f24ad8fce17a5b2b0504a51497c1193a40a",
       "skillPath": "skills/javascript-testing-expert/SKILL.md",
-      "computedHash": "a01dcd9b4e74a629253b340e9a15e3ee647af1c785f32637e7006d9a26d43150"
+      "source": "dubzzz/fast-check",
+      "sourceType": "github"
     },
     "sandbox-migrate-to-next": {
-      "source": "cloudflare/skills",
-      "sourceType": "github",
+      "computedHash": "7fe83f69cff74d317e9be53cb09df96e23de42b942e03dff669755a73c67e73a",
       "skillPath": "skills/sandbox-migrate-to-next/SKILL.md",
-      "computedHash": "8efafcedb1d674900751d683c416452a2320dea8a57d4257c3c61d1a3a127e12"
+      "source": "cloudflare/skills",
+      "sourceType": "github"
     },
     "sandbox-next": {
-      "source": "cloudflare/skills",
-      "sourceType": "github",
+      "computedHash": "884486d1233c33c08a4fe6dd68675f25d69b95561e114c9fdb3d1a118446855c",
       "skillPath": "skills/sandbox-next/SKILL.md",
-      "computedHash": "e399a6cadee9ce2a48731c796f1d89e7b7a84cbe45f1ecf9da5c235b41133b95"
+      "source": "cloudflare/skills",
+      "sourceType": "github"
     },
     "sandbox-stable": {
-      "source": "cloudflare/skills",
-      "sourceType": "github",
+      "computedHash": "06ce5806ea32bb8d235889a1af62b037db5f9ebbe5df88c1dd84276a178bd1e3",
       "skillPath": "skills/sandbox-stable/SKILL.md",
-      "computedHash": "1b77b09631eb6c01d4b2d5c97afd7e24fd588d6fa8c8dc421abeb7acdf26d2bb"
+      "source": "cloudflare/skills",
+      "sourceType": "github"
+    },
+    "storybook-init": {
+      "commit": "2c124c53511fe9db437557833f72a1984aa66226",
+      "computedHash": "5f69de886d5f079f02d3f111b8fe91f2497110d127d190c47f19ad235feaa42a",
+      "installMode": "copy",
+      "ref": "v11.0.2",
+      "skillPath": "skills/storybook-init/SKILL.md",
+      "source": "storybookjs/skills",
+      "sourceType": "github"
+    },
+    "storybook-setup": {
+      "commit": "2c124c53511fe9db437557833f72a1984aa66226",
+      "computedHash": "a7d19d80e3362781a5c39a2c45eca1eda5d5d0947fd18b831a79c62759a55586",
+      "installMode": "copy",
+      "ref": "v11.0.2",
+      "skillPath": "skills/storybook-setup/SKILL.md",
+      "source": "storybookjs/skills",
+      "sourceType": "github"
+    },
+    "storybook-upgrade": {
+      "commit": "2c124c53511fe9db437557833f72a1984aa66226",
+      "computedHash": "c3f1eaa43e85887e70e7c6bb1f5dd2697c322585663c0732a6dc408ad4af1b30",
+      "installMode": "copy",
+      "ref": "v11.0.2",
+      "skillPath": "skills/storybook-upgrade/SKILL.md",
+      "source": "storybookjs/skills",
+      "sourceType": "github"
     },
     "supabase": {
-      "source": "supabase/agent-skills",
-      "sourceType": "github",
+      "computedHash": "338d074a99b84c8e0882b623d413c16250279c75d185c5c00770d7c8670c9f4e",
       "skillPath": "skills/supabase/SKILL.md",
-      "computedHash": "583344c20e90f3654dbb0632f088d89fd9f1dde8ac85e8a644dd12eee59b1380"
+      "source": "supabase/agent-skills",
+      "sourceType": "github"
     },
     "supabase-postgres-best-practices": {
-      "source": "supabase/agent-skills",
-      "sourceType": "github",
+      "computedHash": "3eb972c2d7c818e544e35cc33ea8d7147d4d78ae08142ef40037b0fbac7a2505",
       "skillPath": "skills/supabase-postgres-best-practices/SKILL.md",
-      "computedHash": "e14e276241805c97dbcfe40dcbea1a3035269cc7293cac4b1832dda41a835e60"
+      "source": "supabase/agent-skills",
+      "sourceType": "github"
+    },
+    "test-stories": {
+      "commit": "2c124c53511fe9db437557833f72a1984aa66226",
+      "computedHash": "eaef98166ba3cc644e5bc6c90a9ab0dfd2c3490c339dee992789123aa50ad203",
+      "installMode": "copy",
+      "ref": "v11.0.2",
+      "skillPath": "skills/test-stories/SKILL.md",
+      "source": "storybookjs/skills",
+      "sourceType": "github"
     },
     "turborepo": {
-      "source": "vercel/turborepo",
-      "sourceType": "github",
+      "computedHash": "",
       "skillPath": "skills/turborepo/SKILL.md",
-      "computedHash": "623867566bc273610247d779101c230decdfaa79599bbb75324fa85e8bfc76f8"
+      "source": "vercel/turborepo",
+      "sourceType": "github"
     },
     "turnstile-spin": {
-      "source": "cloudflare/skills",
-      "sourceType": "github",
+      "computedHash": "296adf8535186e32c6d1faf6480d294f259ef56a2f7a687bf9447924c8729423",
       "skillPath": "skills/turnstile-spin/SKILL.md",
-      "computedHash": "62a5165f9a3a8c92561351529c3c4fd0d0777ad2f2c873494aed6113e024dba1"
+      "source": "cloudflare/skills",
+      "sourceType": "github"
+    },
+    "ui-review": {
+      "commit": "2c124c53511fe9db437557833f72a1984aa66226",
+      "computedHash": "a591f65c32c897543f3f3514ea049df1ac88c0db98d2c2a810b713e0a1a69afd",
+      "installMode": "copy",
+      "ref": "v11.0.2",
+      "skillPath": "skills/ui-review/SKILL.md",
+      "source": "storybookjs/skills",
+      "sourceType": "github"
     },
     "vercel-react-best-practices": {
-      "source": "vercel-labs/agent-skills",
-      "sourceType": "github",
+      "computedHash": "",
       "skillPath": "skills/react-best-practices/SKILL.md",
-      "computedHash": "ca7b0c0c6e5f2750043f7f0cd72d16ac4e2abc48f9b5500d047a4b77a2506212"
+      "source": "vercel-labs/agent-skills",
+      "sourceType": "github"
     },
     "web-perf": {
-      "source": "cloudflare/skills",
-      "sourceType": "github",
+      "computedHash": "6a3d1d5c19cd30d770d7b01ea63c0736a70152b4a3894a5e12755bc9cbd62e98",
       "skillPath": "skills/web-perf/SKILL.md",
-      "computedHash": "72d0dd9706147e19bf3c1a36fdc02570f77685541d89d901a3a2f570824ba3cb"
+      "source": "cloudflare/skills",
+      "sourceType": "github"
     },
     "workers-best-practices": {
-      "source": "cloudflare/skills",
-      "sourceType": "github",
+      "computedHash": "7dc9cf1a6080082f7baac587b6b9771a7fcd49e90ab9e8e4c8ebac0c043fadde",
       "skillPath": "skills/workers-best-practices/SKILL.md",
-      "computedHash": "61834fa098e16280aae54e584f5a16e047391790b1e1e4995c0e9a111d6d75c3"
+      "source": "cloudflare/skills",
+      "sourceType": "github"
     },
     "wrangler": {
-      "source": "cloudflare/skills",
-      "sourceType": "github",
+      "computedHash": "4bf0fb80c0a36da7bae9f5962e13054f31b6a918f6452733e6d8e9321bd2e116",
       "skillPath": "skills/wrangler/SKILL.md",
-      "computedHash": "4d247a243fec7e23f1247976e0e491520cb0feb397c5477022551e7b4f5cdd93"
+      "source": "cloudflare/skills",
+      "sourceType": "github"
+    },
+    "write-stories": {
+      "commit": "2c124c53511fe9db437557833f72a1984aa66226",
+      "computedHash": "1d4296b4ca4d9c26efa1672cf150c075ef86222c913749b4843e97d1da200a90",
+      "installMode": "copy",
+      "ref": "v11.0.2",
+      "skillPath": "skills/write-stories/SKILL.md",
+      "source": "storybookjs/skills",
+      "sourceType": "github"
     }
-  }
+  },
+  "version": 2
 }

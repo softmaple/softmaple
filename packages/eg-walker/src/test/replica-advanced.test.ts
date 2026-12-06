@@ -1,4 +1,5 @@
 import { describe, it, expect } from "vitest";
+import { EventGraph } from "../graph/event-graph";
 import { EgWalkerReplica } from "../core/replica";
 import { OPERATION_TYPE } from "../constants/operation-types";
 import type { GraphEvent, SerializedGraphInput } from "../types";
@@ -19,27 +20,86 @@ describe("EgWalkerReplica - Edge cases and error handling", () => {
     api.eventGraph.addEvent = originalAddEvent;
   });
 
-  it("should propagate non-duplicate errors in applyRemoteEvent", () => {
-    const api = new EgWalkerReplica("r1");
-
+  it("rolls back a remote append that throws after writing", () => {
+    const graph = new EventGraph();
+    const api = new EgWalkerReplica("r1", "", graph);
     const event: GraphEvent = {
       id: "r2:0",
       parentVersion: new Set(),
       operation: { type: OPERATION_TYPE.INSERT, index: 0, text: "test" },
-      timestamp: Date.now(),
+      timestamp: 0,
+    };
+    const addEvent = graph.addEvent;
+    graph.addEvent = (input) => {
+      addEvent.call(graph, input);
+      throw new Error("append failed");
     };
 
-    // @ts-expect-error - swap eventGraph.addEvent for the failing branch
-    const originalAddEvent = api.eventGraph.addEvent.bind(api.eventGraph);
-    // @ts-expect-error - same
-    api.eventGraph.addEvent = () => {
-      throw new Error("Network error");
-    };
+    expect(() => api.applyRemoteEvent(event)).toThrow("append failed");
+    expect(graph.hasEvent(event.id)).toBe(false);
+    expect(api.getText()).toBe("");
+    graph.addEvent = addEvent;
+    expect(api.applyRemoteEvent(event).status).toBe("integrated");
+    expect(api.getText()).toBe("test");
+  });
 
-    expect(() => api.applyRemoteEvent(event)).toThrow("Network error");
+  it("integrates the operation and parent set observed on the first read", () => {
+    const api = new EgWalkerReplica("r1");
+    api.insert(0, "a");
+    const parents = new Set<string>();
+    let iterations = 0;
+    Object.defineProperty(parents, Symbol.iterator, {
+      value: function* () {
+        if (++iterations === 1) yield "r1:0";
+      },
+    });
+    let operationReads = 0;
+    const result = api.applyRemoteEvent({
+      id: "peer:0",
+      parentVersion: parents,
+      get operation() {
+        return {
+          type: OPERATION_TYPE.INSERT,
+          index: 1,
+          text: ++operationReads === 1 ? "b" : "c",
+        } as const;
+      },
+      timestamp: 1,
+    });
+    expect(result.status).toBe("integrated");
+    expect(api.getText()).toBe("ab");
+    expect(api.exportEventGraph()[1]).toMatchObject({
+      parentVersion: new Set(["r1:0"]),
+      operation: { text: "b" },
+    });
+    expect(iterations).toBe(1);
+    expect(operationReads).toBe(1);
+  });
 
-    // @ts-expect-error - restore
-    api.eventGraph.addEvent = originalAddEvent;
+  it.each([
+    "peer:0",
+    "custom",
+  ])("checks duplicates of %s against the detached event", (id) => {
+    const api = new EgWalkerReplica("local");
+    const event = {
+      id,
+      timestamp: 1,
+      parentVersion: new Set<string>(),
+      operation: { type: OPERATION_TYPE.INSERT, text: "a", index: 0 },
+    } as const;
+    api.applyRemoteEvent(event);
+    const child = api.insert(1, "b")!;
+    for (const index of [0, 3]) {
+      expect(() =>
+        api.applyRemoteEvent({
+          ...event,
+          parentVersion: new Set([child.id]),
+          operation: { ...event.operation, index },
+        }),
+      ).toThrow(/conflicts with an existing ID/);
+    }
+    expect(api.exportEventGraph()).toHaveLength(2);
+    expect(api.getText()).toBe("ab");
   });
 
   it("should handle deserialize with eventGraph data", () => {

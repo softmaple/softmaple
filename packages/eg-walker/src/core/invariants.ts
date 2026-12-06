@@ -16,93 +16,75 @@ import type { DocumentState, GraphEvent, ExternalOperation } from "../types";
 export function assertRemoteEventStructure(
   event: unknown,
 ): asserts event is GraphEvent {
-  const candidate = event as unknown as Record<string, unknown>;
-  if (typeof candidate.id !== "string" || candidate.id.length === 0) {
-    throw new Error("remote event id must be a non-empty string");
-  }
-  if (!(candidate.parentVersion instanceof Set)) {
-    throw new Error(
-      `remote event ${candidate.id} parentVersion must be a Set of event IDs`,
-    );
-  }
-  const parents = new Set<string>();
-  for (const parent of candidate.parentVersion) {
-    if (typeof parent !== "string" || parent.length === 0) {
-      throw new Error(
-        `remote event ${candidate.id} has a non-string parent event ID`,
-      );
-    }
-    if (parent === candidate.id) {
-      throw new Error(`remote event ${candidate.id} cannot parent itself`);
-    }
-    parents.add(parent);
-  }
-  if (
-    typeof candidate.timestamp !== "number" ||
-    !Number.isFinite(candidate.timestamp)
-  ) {
-    throw new Error(`remote event ${candidate.id} has an invalid timestamp`);
-  }
-  if (candidate.operation === null || typeof candidate.operation !== "object") {
-    throw new Error(`remote event ${candidate.id} has an invalid operation`);
-  }
-  const operation = candidate.operation as Record<string, unknown>;
-  if (operation.type === OPERATION_TYPE.INSERT) {
-    if (
-      typeof operation.index !== "number" ||
-      typeof operation.text !== "string"
-    ) {
-      throw new Error(`remote event ${candidate.id} has an invalid insert`);
-    }
-  } else if (operation.type === OPERATION_TYPE.DELETE) {
-    if (
-      typeof operation.index !== "number" ||
-      typeof operation.length !== "number"
-    ) {
-      throw new Error(`remote event ${candidate.id} has an invalid delete`);
-    }
-  } else {
-    throw new Error(
-      `remote event ${candidate.id} has an unknown operation type`,
-    );
-  }
+  readRemoteEvent(event as GraphEvent, false);
 }
 
-/**
- * Validate and detach a caller-owned event before it can enter replica state.
- */
-export const cloneRemoteEvent = (event: GraphEvent): GraphEvent => {
-  assertRemoteEventStructure(event);
-  const candidate = event as {
-    id: string;
-    parentVersion: Set<string>;
-    timestamp: number;
-    operation: ExternalOperation;
-  };
-  const operation = candidate.operation;
-  const parents = new Set<string>();
-  for (const parent of candidate.parentVersion) {
-    parents.add(parent);
+/** Read and validate each field once, optionally retaining a detached copy. */
+const readRemoteEvent = (event: GraphEvent, detach: boolean): GraphEvent => {
+  const id = event?.id;
+  if (typeof id !== "string" || id.length === 0) {
+    throw new Error("remote event id must be a non-empty string");
   }
-  const clonedOperation: ExternalOperation =
-    operation.type === OPERATION_TYPE.INSERT
-      ? {
-          type: OPERATION_TYPE.INSERT,
-          index: operation.index,
-          text: operation.text,
-        }
-      : {
-          type: OPERATION_TYPE.DELETE,
-          index: operation.index,
-          length: operation.length,
-        };
+  const parentVersion = event.parentVersion;
+  if (!(parentVersion instanceof Set)) {
+    throw new Error(
+      `remote event ${id} parentVersion must be a Set of event IDs`,
+    );
+  }
+  const parents = detach ? new Set<string>() : null;
+  for (const parent of parentVersion) {
+    if (typeof parent !== "string" || parent.length === 0) {
+      throw new Error(`remote event ${id} has a non-string parent event ID`);
+    }
+    if (parent === id) {
+      throw new Error(`remote event ${id} cannot parent itself`);
+    }
+    parents?.add(parent);
+  }
+  const timestamp = event.timestamp;
+  if (typeof timestamp !== "number" || !Number.isFinite(timestamp)) {
+    throw new Error(`remote event ${id} has an invalid timestamp`);
+  }
+  const operation = event.operation;
+  if (operation === null || typeof operation !== "object") {
+    throw new Error(`remote event ${id} has an invalid operation`);
+  }
+  const type = operation.type;
+  if (type === OPERATION_TYPE.INSERT) {
+    const { index, text } = operation;
+    if (typeof index !== "number" || typeof text !== "string") {
+      throw new Error(`remote event ${id} has an invalid insert`);
+    }
+    if (parents !== null) {
+      return {
+        id,
+        parentVersion: parents,
+        timestamp,
+        operation: { type, index, text },
+      };
+    }
+  } else if (type === OPERATION_TYPE.DELETE) {
+    const { index, length } = operation;
+    if (typeof index !== "number" || typeof length !== "number") {
+      throw new Error(`remote event ${id} has an invalid delete`);
+    }
+    if (parents !== null) {
+      return {
+        id,
+        parentVersion: parents,
+        timestamp,
+        operation: { type, index, length },
+      };
+    }
+  } else {
+    throw new Error(`remote event ${id} has an unknown operation type`);
+  }
+  return event;
+};
 
-  const cloned: GraphEvent = {
-    id: candidate.id,
-    operation: clonedOperation,
-    parentVersion: parents,
-    timestamp: candidate.timestamp,
-  };
+/** Validate and detach a caller-owned event before it can enter replica state. */
+export const cloneRemoteEvent = (event: GraphEvent): GraphEvent => {
+  const cloned = readRemoteEvent(event, true);
   assertRemoteEventWellFormed(cloned);
   return cloned;
 };

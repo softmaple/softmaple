@@ -186,114 +186,120 @@ export const applyInsert = (
   let conflictRegionEmpty = knownBoundary;
 
   if (!knownBoundary) {
-    if (operationIndex === 0) {
-      if (sequence.prepareLength < 0) {
-        sequence.prepareBoundaryToPositionAndOffset(operationIndex);
-      }
-      firstInsertPosition = 0;
-      originLeftRecord = undefined;
-      originLeft = null;
-      if (sequence.findFirstAnchor(insertAnchorLanding)) {
-        const candidate = insertAnchorLanding.item;
-        if (candidate !== undefined && candidate.originLeft === null) {
-          originRightPosition = insertAnchorLanding.position;
-          originRight = candidate.id;
+    try {
+      if (operationIndex === 0) {
+        if (sequence.prepareLength < 0) {
+          sequence.prepareBoundaryToPositionAndOffset(operationIndex);
         }
-      }
-      const rightBound = originRightPosition ?? sequence.length;
-      conflictRegionEmpty = rightBound === 0;
-    } else {
-      if (
-        !Number.isSafeInteger(operationIndex) ||
-        operationIndex < 0 ||
-        operationIndex > sequence.prepareLength
-      ) {
-        // Delegate out-of-range / non-integer errors to keep identical messages.
-        sequence.prepareBoundaryToPositionAndOffset(operationIndex);
-      }
-      sequence.findPrepareLanding(
-        operationIndex - 1,
-        false,
-        insertPrepareLanding,
-      );
-      const landedPosition = insertPrepareLanding.position;
-      const landedItem = insertPrepareLanding.item!;
-      const splitOffset = insertPrepareLanding.offsetInRecord + 1;
-      let didSplit = false;
-      if (splitOffset < landedItem.content.length) {
-        recordSplitter.splitRecordItem(landedItem, splitOffset);
-        didSplit = true;
-      }
-      firstInsertPosition = landedPosition + 1;
-      originLeftRecord = landedItem;
-      originLeft = landedItem.id;
-
-      // Fast path: check typed-run extension before searching for originRight,
-      // since an extendable run has originRight === null and no children.
-      if (
-        !didSplit &&
-        insertedText.length === 1 &&
-        canonical &&
-        landedItem.originRight === null &&
-        canExtendTypedRun(
-          landedItem,
-          agent,
-          eventSequence,
-          insertedText.length,
-          deps,
-          deps.allowSegmentedTypedRunExtension(),
-        )
-      ) {
-        const effectIndex = applyTypedRunExtension(
-          landedItem,
-          insertedText,
-          deps,
-          deferTextMaterialization,
+        firstInsertPosition = 0;
+        originLeftRecord = undefined;
+        originLeft = null;
+        if (sequence.findFirstAnchor(insertAnchorLanding)) {
+          const candidate = insertAnchorLanding.item;
+          if (candidate !== undefined && candidate.originLeft === null) {
+            originRightPosition = insertAnchorLanding.position;
+            originRight = candidate.id;
+          }
+        }
+        const rightBound = originRightPosition ?? sequence.length;
+        conflictRegionEmpty = rightBound === 0;
+      } else {
+        if (
+          !Number.isSafeInteger(operationIndex) ||
+          operationIndex < 0 ||
+          operationIndex > sequence.prepareLength
+        ) {
+          // Delegate out-of-range / non-integer errors to keep identical messages.
+          sequence.prepareBoundaryToPositionAndOffset(operationIndex);
+        }
+        sequence.findPrepareLanding(
+          operationIndex - 1,
+          false,
+          insertPrepareLanding,
         );
-        if (tailResult !== undefined) {
-          tailResult.item = landedItem;
+        const landedPosition = insertPrepareLanding.position;
+        const landedItem = insertPrepareLanding.item!;
+        const splitOffset = insertPrepareLanding.offsetInRecord + 1;
+        let didSplit = false;
+        if (splitOffset < landedItem.content.length) {
+          recordSplitter.splitRecordItem(landedItem, splitOffset);
+          didSplit = true;
         }
-        if (deferTextMaterialization) {
-          return NO_TRANSFORMED_OPERATIONS;
-        }
-        if (effectIndex === null) {
-          throw new Error(
-            "Typed-run extension did not produce an effect index",
-          );
-        }
-        return collectTransformedOperations
-          ? [
-              {
-                type: OPERATION_TYPE.INSERT,
-                index: effectIndex,
-                text: insertedText,
-              },
-            ]
-          : NO_TRANSFORMED_OPERATIONS;
-      }
+        firstInsertPosition = landedPosition + 1;
+        originLeftRecord = landedItem;
+        originLeft = landedItem.id;
 
-      const foundAnchor = didSplit
-        ? sequence.findNextAnchorAfterItem(
+        // Fast path: check typed-run extension before searching for originRight,
+        // since an extendable run has originRight === null and no children.
+        if (
+          !didSplit &&
+          insertedText.length === 1 &&
+          canonical &&
+          landedItem.originRight === null &&
+          canExtendTypedRun(
             landedItem,
-            landedPosition,
-            insertAnchorLanding,
+            agent,
+            eventSequence,
+            insertedText.length,
+            deps,
+            deps.allowSegmentedTypedRunExtension(),
           )
-        : sequence.findNextAnchorAfterLeaf(
-            insertPrepareLanding.leaf!,
-            insertPrepareLanding.leafOffset + 1,
-            firstInsertPosition,
-            insertAnchorLanding,
+        ) {
+          const effectIndex = applyTypedRunExtension(
+            landedItem,
+            insertedText,
+            deps,
+            deferTextMaterialization,
           );
-      if (foundAnchor) {
-        const candidate = insertAnchorLanding.item;
-        if (candidate !== undefined && candidate.originLeft === originLeft) {
-          originRightPosition = insertAnchorLanding.position;
-          originRight = candidate.id;
+          if (tailResult !== undefined) {
+            tailResult.item = landedItem;
+          }
+          if (deferTextMaterialization) {
+            return NO_TRANSFORMED_OPERATIONS;
+          }
+          if (effectIndex === null) {
+            throw new Error(
+              "Typed-run extension did not produce an effect index",
+            );
+          }
+          return collectTransformedOperations
+            ? [
+                {
+                  type: OPERATION_TYPE.INSERT,
+                  index: effectIndex,
+                  text: insertedText,
+                },
+              ]
+            : NO_TRANSFORMED_OPERATIONS;
         }
-      }
 
-      const rightBound = originRightPosition ?? sequence.length;
-      conflictRegionEmpty = firstInsertPosition === rightBound;
+        const foundAnchor = didSplit
+          ? sequence.findNextAnchorAfterItem(
+              landedItem,
+              landedPosition,
+              insertAnchorLanding,
+            )
+          : sequence.findNextAnchorAfterLeaf(
+              insertPrepareLanding.leaf!,
+              insertPrepareLanding.leafOffset + 1,
+              firstInsertPosition,
+              insertAnchorLanding,
+            );
+        if (foundAnchor) {
+          const candidate = insertAnchorLanding.item;
+          if (candidate !== undefined && candidate.originLeft === originLeft) {
+            originRightPosition = insertAnchorLanding.position;
+            originRight = candidate.id;
+          }
+        }
+
+        const rightBound = originRightPosition ?? sequence.length;
+        conflictRegionEmpty = firstInsertPosition === rightBound;
+      }
+    } finally {
+      insertPrepareLanding.item = undefined;
+      insertPrepareLanding.leaf = null;
+      insertAnchorLanding.item = undefined;
     }
   } else if (
     insertedText.length === 1 &&

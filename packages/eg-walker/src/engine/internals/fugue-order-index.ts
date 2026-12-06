@@ -425,7 +425,15 @@ export class FugueOrderIndex {
     }
     const leftAgent = leftItem.agent;
     const rightAgent = rightItem.agent;
-    if (leftAgent >= 0 && rightAgent >= 0 && this.compareAgents !== undefined) {
+    if (
+      leftAgent >= 0 &&
+      rightAgent >= 0 &&
+      this.compareAgents !== undefined &&
+      leftItem.external === undefined &&
+      rightItem.external === undefined &&
+      (!leftItem.run || this.getSortKey(left).prefix !== null) &&
+      (!rightItem.run || this.getSortKey(right).prefix !== null)
+    ) {
       if (leftAgent !== rightAgent) {
         return this.compareAgents(leftAgent, rightAgent);
       }

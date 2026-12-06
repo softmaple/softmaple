@@ -8,6 +8,11 @@ import {
   type EngineStats,
   type IntegrationScanBudget,
 } from "../engine/internals/engine-types";
+import { FugueOrderIndex } from "../engine/internals/fugue-order-index";
+import {
+  sequenceFromRecords,
+  type EngineSequenceRecord,
+} from "../engine/internals/sequence-records";
 import { EventGraph } from "../graph/event-graph";
 import type { GraphEvent } from "../types";
 import { traceParamsArb } from "./property/arbitraries";
@@ -104,6 +109,40 @@ const splitTypedRunWithRootFork = (count: number): GraphEvent[] => [
 ];
 
 describe("FugueOrderIndex structural bounds", () => {
+  it.each([
+    "external-id",
+    "peer:-1",
+  ])("orders restored typed run %s by event ID during rebuild and insertion", (eventId) => {
+    const record = (
+      eventId: string,
+      startSequence: number,
+    ): EngineSequenceRecord => ({
+      id: `${eventId}:0`,
+      eventId,
+      content: "x",
+      originLeft: null,
+      originRight: null,
+      everDeleted: false,
+      prepareState: 1,
+      run: { replicaId: "peer", startSequence },
+    });
+    const sequence = sequenceFromRecords([
+      record("peer:2", 2),
+      record(eventId, -1),
+      record("peer:3", 3),
+    ]);
+    const [first, second, third] = sequence.toArray();
+    const index = new FugueOrderIndex(
+      sequence,
+      () => undefined,
+      (item) => item.external?.eventId ?? `peer:${item.sequence}`,
+      () => 0,
+    );
+    index.rebuild([first!, second!]);
+    expect(index.isBuilt).toBe(true);
+    expect(index.integrate(third!)).toBe(1);
+  });
+
   it("integrates concurrent root siblings without linear conflict probes", () => {
     const events = concurrentRoots(1_600);
     const graph = EventGraph.fromEvents(events);

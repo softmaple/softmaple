@@ -142,6 +142,8 @@ import {
   type CausalEventBatch,
 } from "./causal-event-batch";
 
+const builtInAddEvent = EventGraph.prototype.addEvent;
+
 type Utf16DocumentView = Pick<
   PersistentUtf16Rope,
   "length" | "hasSurrogateCodeUnits" | "codeUnitAt"
@@ -1251,135 +1253,90 @@ export class EgWalkerReplica {
    * surfaced in the `integrated` result; see the type docstring for the
    * paths where `operation` is `null`.
    */
-  applyRemoteEvent(event: GraphEvent): ApplyRemoteEventResult {
+  applyRemoteEvent(input: GraphEvent): ApplyRemoteEventResult {
+    const event = cloneRemoteEvent(input);
     const graph = this.ensureEventGraph();
+    const remoteEvents = this.remoteEvents;
     if (
-      event !== null &&
-      typeof event === "object" &&
-      event.parentVersion !== null &&
-      typeof event.parentVersion === "object" &&
-      Object.getPrototypeOf(event.parentVersion) === Set.prototype &&
-      (this.remoteEvents?.pendingCount ?? 0) === 0
+      (remoteEvents?.pendingCount ?? 0) === 0 &&
+      this.engine === null &&
+      graph.addEvent === builtInAddEvent &&
+      this.equalsCurrentVersion(event.parentVersion)
     ) {
-      assertRemoteEventStructure(event);
-      assertRemoteEventWellFormed(event);
-      if (
-        this.engine === null &&
-        this.equalsCurrentVersion(event.parentVersion)
-      ) {
-        let validatedOperation: ExternalOperation | null;
-        try {
-          validatedOperation = this.validateLocalOperation(event.operation);
-        } catch (error) {
-          if (graph.hasEvent(event.id)) {
-            assertMatchingDuplicate(graph.getEvent(event.id)!, event);
-            return { status: APPLY_REMOTE_EVENT_STATUS.Duplicate };
-          }
-          throw error;
-        }
-
-        const soleCurrentId = this.soleCurrentVersionId;
-        const soleFrontierRank = graph.getSoleFrontierRank();
-        let appended = false;
-        if (
-          graph.addEvent === EventGraph.prototype.addEvent &&
-          (soleCurrentId !== null
-            ? soleFrontierRank >= 0 &&
-              graph.getSoleFrontierId() === soleCurrentId
-            : event.parentVersion.size === 0 && graph.getFrontierSize() === 0)
-        ) {
-          const result = graph.tryAppendRemoteCanonicalSingleton(
-            event.id,
-            soleCurrentId !== null ? soleFrontierRank : -1,
-            event.operation,
-            event.timestamp,
-          );
-          if (result === "duplicate") {
-            assertMatchingDuplicate(graph.getEvent(event.id)!, event);
-            return { status: APPLY_REMOTE_EVENT_STATUS.Duplicate };
-          }
-          appended = result === "appended";
-        }
-        if (!appended) {
-          if (graph.hasEvent(event.id)) {
-            assertMatchingDuplicate(graph.getEvent(event.id)!, event);
-            return { status: APPLY_REMOTE_EVENT_STATUS.Duplicate };
-          }
-          graph.addEvent(event);
-        }
-        this.engineStatsOverride = null;
-        this.restoredSequenceRecords = null;
-        this.restoredDeleteTargets = null;
-        this.creditNewlyIntegrated(1);
-        if (validatedOperation !== null) {
-          this.applyPlainDocumentOperation(validatedOperation);
-        }
-        if (graph.getFrontierSize() === 1) {
-          const soleId = graph.getSoleFrontierId();
-          this.setSingletonCurrentVersion(soleId);
-          this.criticalCheckpoints.recordSingleton(
-            soleId,
-            this.documentBuffer,
-            graph.getEventCount(),
-          );
-        } else {
-          this.setCurrentVersion(graph.getFrontierView());
-        }
-        this.incrementalApplyCount++;
-        this.lastReplaySource = REPLAY_SOURCE.INCREMENTAL;
-        this.clearSupersededReplayCacheRefusal();
-        return {
-          status: APPLY_REMOTE_EVENT_STATUS.Integrated,
-          operation: toPositionOperation(validatedOperation),
-        };
-      }
-      if (graph.hasEvent(event.id)) {
-        const known = graph.getEvent(event.id)!;
-        assertMatchingDuplicate(known, event);
-        return { status: APPLY_REMOTE_EVENT_STATUS.Duplicate };
-      }
-      let hasMissingParent = false;
-      for (const parent of event.parentVersion) {
-        if (!graph.hasEvent(parent)) {
-          hasMissingParent = true;
-          break;
-        }
-      }
-      if (hasMissingParent) {
-        return this.applyRemoteEvents([cloneRemoteEvent(event)]).results[0]!;
-      }
-      const extendsCurrentVersion = this.equalsCurrentVersion(
-        event.parentVersion,
-      );
-      const snapshot = this.captureRemoteBatchSnapshot();
-      const transaction = graph.beginAppendTransaction();
+      let validatedOperation: ExternalOperation | null;
       try {
-        graph.addEvent(event);
-        const effect = this.advanceWithEvent(event, extendsCurrentVersion);
-        transaction.commit();
-        return {
-          status: APPLY_REMOTE_EVENT_STATUS.Integrated,
-          operation: effect.operation,
-        };
+        validatedOperation = this.validateLocalOperation(event.operation);
       } catch (error) {
-        transaction.rollback();
-        this.restoreRemoteBatchSnapshot(snapshot, graph);
+        if (graph.hasEvent(event.id)) {
+          assertMatchingDuplicate(graph.getEvent(event.id)!, event);
+          return { status: APPLY_REMOTE_EVENT_STATUS.Duplicate };
+        }
         throw error;
       }
-    }
 
-    const cloned = cloneRemoteEvent(event);
-    const remoteEvents = this.ensureRemoteEvents();
-    const known = graph.hasEvent(cloned.id)
-      ? graph.getEvent(cloned.id)
-      : remoteEvents.getBufferedEvent(cloned.id);
+      const soleCurrentId = this.soleCurrentVersionId;
+      const soleFrontierRank = graph.getSoleFrontierRank();
+      let appended = false;
+      if (
+        soleCurrentId !== null
+          ? soleFrontierRank >= 0 && graph.getSoleFrontierId() === soleCurrentId
+          : event.parentVersion.size === 0 && graph.getFrontierSize() === 0
+      ) {
+        const result = graph.tryAppendRemoteCanonicalSingleton(
+          event.id,
+          soleCurrentId !== null ? soleFrontierRank : -1,
+          event.operation,
+          event.timestamp,
+        );
+        if (result === "duplicate") {
+          assertMatchingDuplicate(graph.getEvent(event.id)!, event);
+          return { status: APPLY_REMOTE_EVENT_STATUS.Duplicate };
+        }
+        appended = result === "appended";
+      }
+      if (!appended) {
+        if (graph.hasEvent(event.id)) {
+          assertMatchingDuplicate(graph.getEvent(event.id)!, event);
+          return { status: APPLY_REMOTE_EVENT_STATUS.Duplicate };
+        }
+        builtInAddEvent.call(graph, event);
+      }
+      this.engineStatsOverride = null;
+      this.restoredSequenceRecords = null;
+      this.restoredDeleteTargets = null;
+      this.creditNewlyIntegrated(1);
+      if (validatedOperation !== null) {
+        this.applyPlainDocumentOperation(validatedOperation);
+      }
+      if (graph.getFrontierSize() === 1) {
+        const soleId = graph.getSoleFrontierId();
+        this.setSingletonCurrentVersion(soleId);
+        this.criticalCheckpoints.recordSingleton(
+          soleId,
+          this.documentBuffer,
+          graph.getEventCount(),
+        );
+      } else {
+        this.setCurrentVersion(graph.getFrontierView());
+      }
+      this.incrementalApplyCount++;
+      this.lastReplaySource = REPLAY_SOURCE.INCREMENTAL;
+      this.clearSupersededReplayCacheRefusal();
+      return {
+        status: APPLY_REMOTE_EVENT_STATUS.Integrated,
+        operation: toPositionOperation(validatedOperation),
+      };
+    }
+    const known = graph.hasEvent(event.id)
+      ? graph.getEvent(event.id)
+      : remoteEvents?.getBufferedEvent(event.id);
     if (known !== undefined) {
-      assertMatchingDuplicate(known, cloned);
+      assertMatchingDuplicate(known, event);
       return { status: APPLY_REMOTE_EVENT_STATUS.Duplicate };
     }
-    let hasMissingParent = remoteEvents.pendingCount !== 0;
+    let hasMissingParent = (remoteEvents?.pendingCount ?? 0) !== 0;
     if (!hasMissingParent) {
-      for (const parent of cloned.parentVersion) {
+      for (const parent of event.parentVersion) {
         if (!graph.hasEvent(parent)) {
           hasMissingParent = true;
           break;
@@ -1387,17 +1344,17 @@ export class EgWalkerReplica {
       }
     }
     if (hasMissingParent) {
-      return this.applyRemoteEvents([cloned]).results[0]!;
+      return this.applyRemoteEvents([event]).results[0]!;
     }
 
     const extendsCurrentVersion = this.equalsCurrentVersion(
-      cloned.parentVersion,
+      event.parentVersion,
     );
     const snapshot = this.captureRemoteBatchSnapshot();
     const transaction = graph.beginAppendTransaction();
     try {
-      graph.addEvent(cloned);
-      const effect = this.advanceWithEvent(cloned, extendsCurrentVersion);
+      graph.addEvent(event);
+      const effect = this.advanceWithEvent(event, extendsCurrentVersion);
       transaction.commit();
       return {
         status: APPLY_REMOTE_EVENT_STATUS.Integrated,

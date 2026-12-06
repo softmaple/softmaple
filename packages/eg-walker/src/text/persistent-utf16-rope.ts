@@ -229,14 +229,13 @@ const replaceBranchChild = (
   const count = oldChildren.length;
   const children = oldChildren.slice();
   children[childIndex] = replacement;
-  const deltaLength = replacement.length - oldChild.length;
-  const oldEnds = node.cumulativeEnds;
-  const cumulativeEnds = oldEnds.slice();
-  for (let index = childIndex; index < count; index++) {
-    cumulativeEnds[index] = oldEnds[index]! + deltaLength;
-  }
-
   if (!node.hasSurrogateCodeUnits && !replacement.hasSurrogateCodeUnits) {
+    const deltaLength = replacement.length - oldChild.length;
+    const oldEnds = node.cumulativeEnds;
+    const cumulativeEnds = oldEnds.slice();
+    for (let index = childIndex; index < count; index++) {
+      cumulativeEnds[index] = oldEnds[index]! + deltaLength;
+    }
     counters.nodeAllocations++;
     return {
       kind: "branch",

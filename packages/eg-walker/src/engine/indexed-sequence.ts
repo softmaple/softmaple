@@ -1481,7 +1481,7 @@ export class IndexedSequence<T extends IndexedSequenceItem<T>> {
         const effect = this.effectWeight(item);
         const anchor = this.anchorWeight(item);
         item.sequenceLeaf = leaf;
-        item.sequenceLeafOffset = leaf.items.length;
+        cacheLeafOffset(item, leaf.items.length);
         leaf.items.push(item);
         leaf.weights.push(prepare, effect, anchor);
         leaf.size++;
@@ -1519,7 +1519,7 @@ export class IndexedSequence<T extends IndexedSequenceItem<T>> {
     for (let offset = 0; offset < items.length; offset++) {
       this.bumpDiagnostic(SequenceOpCategory.LeafLocate);
       if (items[offset] === item) {
-        item.sequenceLeafOffset = offset;
+        cacheLeafOffset(item, offset);
         return offset;
       }
     }
@@ -1554,7 +1554,7 @@ export class IndexedSequence<T extends IndexedSequenceItem<T>> {
       this.bumpDiagnostic(SequenceOpCategory.CursorMiss);
       offset = this.offsetInLeaf(leaf, item);
     } else {
-      item.sequenceLeafOffset = offset;
+      cacheLeafOffset(item, offset);
       this.bumpDiagnostic(SequenceOpCategory.CursorHit);
     }
     this.locatedLeaf = leaf;
@@ -1673,7 +1673,7 @@ export class IndexedSequence<T extends IndexedSequenceItem<T>> {
 
     insertRange(leaf.items, offset, items);
     for (let index = offset; index < leaf.items.length; index++) {
-      leaf.items[index]!.sequenceLeafOffset = index;
+      cacheLeafOffset(leaf.items[index]!, index);
     }
     insertRange(leaf.weights, offset * WEIGHT_STRIDE, weights);
     this.propagateDelta(leaf, items.length, prepareSum, effectSum, anchorSum);
@@ -1706,7 +1706,7 @@ export class IndexedSequence<T extends IndexedSequenceItem<T>> {
       movedAnchorSum += movedWeights[base + ANCHOR_WEIGHT] ?? 0;
       const moved = movedItems[index]!;
       moved.sequenceLeaf = sibling;
-      moved.sequenceLeafOffset = index;
+      cacheLeafOffset(moved, index);
     }
 
     leaf.size = leaf.items.length;
@@ -2104,6 +2104,16 @@ const addPendingNodeWeightDelta = <T extends object>(
   node.pendingAnchorDelta += anchor;
 };
 
+/** Cache the hint only on items that provide a writable offset field. */
+const cacheLeafOffset = <T extends IndexedSequenceItem<T>>(
+  item: T,
+  offset: number,
+): void => {
+  if (Object.getOwnPropertyDescriptor(item, "sequenceLeafOffset")?.writable) {
+    item.sequenceLeafOffset = offset;
+  }
+};
+
 /**
  * Insert one item and its weights at `offset`, shifting the later slots of
  * both leaf arrays right in place. Each array first grows at its end, in
@@ -2121,7 +2131,7 @@ const insertSlot = <T extends IndexedSequenceItem<T>>(
   const weights = leaf.weights;
   const length = items.length;
   item.sequenceLeaf = leaf;
-  item.sequenceLeafOffset = offset;
+  cacheLeafOffset(item, offset);
   if (offset === length) {
     items.push(item);
     weights.push(prepare, effect, anchor);
@@ -2129,11 +2139,11 @@ const insertSlot = <T extends IndexedSequenceItem<T>>(
   }
 
   const last = items[length - 1]!;
-  last.sequenceLeafOffset = length;
+  cacheLeafOffset(last, length);
   items.push(last);
   for (let slot = length - 1; slot > offset; slot--) {
     const shifted = items[slot - 1]!;
-    shifted.sequenceLeafOffset = slot;
+    cacheLeafOffset(shifted, slot);
     items[slot] = shifted;
   }
   items[offset] = item;

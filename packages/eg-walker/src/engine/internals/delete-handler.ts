@@ -305,6 +305,9 @@ export const applyDelete = (
   } catch (error) {
     deleteTargets.abortRecord(targetGroup);
     throw error;
+  } finally {
+    deletePrepareLanding.item = undefined;
+    deletePrepareLanding.leaf = null;
   }
 
   if (packedOrderIndex === undefined) {

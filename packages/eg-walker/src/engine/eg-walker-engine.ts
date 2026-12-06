@@ -754,6 +754,19 @@ export class EgWalkerEngine {
     if (count <= 2) {
       return null;
     }
+    const parents = this.parentScratch;
+    let i = 1;
+    for (; i < count; i++) {
+      parents.length = 0;
+      graph.forEachParentLocalVersion(localVersions[i]!, this.pushParent);
+      if (parents.length !== 1 || parents[0] !== localVersions[i - 1]) {
+        break;
+      }
+    }
+    if (i === count) {
+      return null;
+    }
+
     let indexMap: Map<number, number> | null = null;
     if (firstLocalVersion === undefined) {
       indexMap = new Map<number, number>();
@@ -768,9 +781,7 @@ export class EgWalkerEngine {
     childHead.fill(-1);
     const childTarget: number[] = [];
     const childNext: number[] = [];
-    const parents = this.parentScratch;
     const current = this.currentVersion;
-    let alreadyLinear = true;
     let currentMatchIndex = -1;
 
     for (let i = 0; i < count; i++) {
@@ -778,9 +789,6 @@ export class EgWalkerEngine {
       parents.length = 0;
       graph.forEachParentLocalVersion(lv, this.pushParent);
       const pLen = parents.length;
-      if (i > 0 && (pLen !== 1 || parents[0] !== localVersions[i - 1])) {
-        alreadyLinear = false;
-      }
       let batchParentCount = 0;
       for (let k = 0; k < pLen; k++) {
         const parentLv = parents[k]!;
@@ -806,10 +814,6 @@ export class EgWalkerEngine {
       ) {
         currentMatchIndex = i;
       }
-    }
-
-    if (alreadyLinear) {
-      return null;
     }
 
     const stack: number[] = [];

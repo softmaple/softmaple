@@ -180,10 +180,6 @@ export class TransientUtf16RopeEditor {
       if (this.pendingText.length === 0) {
         this.pendingIndex = -1;
         this.pendingHasSurrogates = false;
-      } else if (this.pendingHasSurrogates) {
-        this.pendingHasSurrogates = containsUtf16SurrogateCodeUnit(
-          this.pendingText,
-        );
       }
       return;
     }

@@ -44,7 +44,7 @@
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
     "dexie": "^4.2.1",
-    "eventemitter3": "^5.0.1",
+    "eventemitter3": "^5.0.4",
     "lexical": "^0.44.0",
     "lucide-react": "^0.562.0",
     "motion": "^12.43.0",
